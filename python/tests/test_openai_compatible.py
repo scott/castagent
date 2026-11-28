@@ -67,6 +67,10 @@ class TestBothProvidersUseTheSharedClass:
         assert xai.key == "xai"
         assert isinstance(xai.impl, OpenAICompatibleProvider)
         assert xai.impl.rewrite_model is None
+        opencode_go = get_provider("opencode-go/kimi-k3")
+        assert opencode_go.key == "opencode-go"
+        assert isinstance(opencode_go.impl, OpenAICompatibleProvider)
+        assert opencode_go.impl.rewrite_model is None
         assert openrouter.impl.rewrite_model is rewrite_openrouter_model
         assert digitalocean.impl.rewrite_model is None
 
@@ -107,6 +111,22 @@ class TestBothProvidersUseTheSharedClass:
             "grok-4.20-0309-reasoning",
         ]
         assert payload["xai"]["modelsFilter"]
+        assert payload["opencode-go"]["envVar"] == "OPENCODE_API_KEY"
+        assert payload["opencode-go"]["prefixes"] == ["opencode-go/"]
+        assert payload["opencode-go"]["baseUrl"] == "https://opencode.ai/inference/go/openai/v1"
+        assert payload["opencode-go"]["modelsPath"] == "/models"
+        assert payload["opencode-go"]["defaultModel"] == "opencode-go/kimi-k3"
+        assert payload["opencode-go"]["fallbackModels"] == [
+            "kimi-k3",
+            "deepseek-v4.1-flash",
+            "glm-5.3-flash",
+        ]
+        assert payload["opencode-go"]["modelsFilter"]
+        opencode_filter = re.compile(payload["opencode-go"]["modelsFilter"])
+        assert opencode_filter.search("kimi-k3")
+        assert not opencode_filter.search("text-embedding-3-small")
+        assert not opencode_filter.search("jev-1.14")
+        assert not opencode_filter.search("gemini-decision-1")
         assert payload["openai-api"]["envVar"] == "OPENAI_API_KEY"
         assert payload["openai-api"]["baseUrl"] == "https://api.openai.com/v1"
         assert "baseUrlEnv" not in payload["openai-api"]
@@ -441,6 +461,28 @@ class TestXaiProvider:
         ]
         assert [model for model in kept if pattern.search(model)] == kept
         assert [model for model in dropped if pattern.search(model)] == []
+
+
+class TestOpenCodeGoProvider:
+    @patch("cast.providers.openai_compatible.ChatOpenAI")
+    def test_create_llm_strips_the_prefix_and_sends_temperature(self, mock_chat, monkeypatch, tmp_path):
+        _home(monkeypatch, tmp_path)
+        monkeypatch.setenv("OPENCODE_API_KEY", "fixture-opencode-key")
+        provider = get_provider("opencode-go/kimi-k3")
+        assert isinstance(provider.impl, OpenAICompatibleProvider)
+        provider.create_llm("opencode-go/kimi-k3", **provider.llm_params("opencode-go/kimi-k3"))
+        kwargs = mock_chat.call_args.kwargs
+        assert kwargs["model"] == "kimi-k3"
+        assert kwargs["api_key"] == "fixture-opencode-key"
+        assert kwargs["base_url"] == "https://opencode.ai/inference/go/openai/v1"
+        assert kwargs["temperature"] == 0.7
+
+    def test_missing_key_names_opencode_go(self, monkeypatch, tmp_path):
+        _home(monkeypatch, tmp_path)
+        provider = get_provider("opencode-go/kimi-k3")
+        assert provider.is_available() is False
+        with pytest.raises(ValueError, match="OPENCODE_API_KEY"):
+            provider.create_llm("opencode-go/kimi-k3")
 
 
 class TestOpenAIDirect:
