@@ -51,6 +51,7 @@ BUILTIN_TOOL_NAMES = frozenset({
     "git_log",
     "git_diff",
     "git_add",
+    "context_size",
 })
 
 # Older spec names still appear in hand-written agent.yaml files.
