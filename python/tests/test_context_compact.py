@@ -19,7 +19,12 @@ from cast.context.compact import (
     save_context,
     with_memory_prefix,
 )
-from cast.tools.context_size import is_summary, trim_tool_hook
+from cast.tools.context_size import (
+    CONTEXT_FILE_MAX_BYTES,
+    is_summary,
+    set_model_id,
+    trim_tool_hook,
+)
 
 
 def _human(text):
@@ -201,6 +206,7 @@ class TestCompactSession:
         assert "NEWER-OLD" in seen["source"]
         assert "OLDEST-MARKER" not in seen["source"]
         assert result[0].content.startswith(OMITTED_NOTE)
+        assert sum(1 for message in result if is_summary(message)) == 1
 
     @pytest.mark.asyncio
     async def test_a_later_compaction_folds_the_previous_summary(self):
@@ -262,19 +268,25 @@ class TestContextFile:
         assert load_context(str(tmp_path), "session-1") is None
 
     def test_oversized_file_is_not_written(self, tmp_path):
-        save_context(str(tmp_path), "session-1", [_human("x" * (1 << 20))])
+        save_context(str(tmp_path), "session-1", [_human("x" * CONTEXT_FILE_MAX_BYTES)])
         assert not _context_path(str(tmp_path), "session-1").exists()
 
+    def test_a_half_megawindow_session_is_written(self, tmp_path):
+        save_context(str(tmp_path), "session-1", [_human("y" * 2_000_000)])
+        path = _context_path(str(tmp_path), "session-1")
+        assert path.exists()
+        assert path.stat().st_size <= CONTEXT_FILE_MAX_BYTES
 
-def _agent_dir(tmp_path):
+
+def _agent_dir(tmp_path, model="openrouter/anthropic/claude-3-7-sonnet"):
     agent_dir = tmp_path / "demo-agent"
     agent_dir.mkdir()
-    (agent_dir / "agent.yaml").write_text("""
+    (agent_dir / "agent.yaml").write_text(f"""
 name: test-agent
 version: "1.0"
 description: "A test agent"
 brain:
-  model: openrouter/anthropic/claude-3-7-sonnet
+  model: {model}
   instructions_file: instructions.md
 tools:
   builtin:
@@ -438,3 +450,191 @@ class TestRuntimeSession:
         assert any("LATEST-USER" in text for text in texts)
         assert all("OLD-TURN" not in text for text in texts)
         assert any(DROP_MARKER in text for text in texts)
+
+
+class TestModelBudget:
+    @pytest.mark.asyncio
+    async def test_a_large_window_keeps_a_session_over_the_default_budget(self):
+        set_model_id("xai/grok-4.7")
+        try:
+            text = "KEEP-MARK" + ("x" * 400_000)
+            result = await compact_session(
+                [_human(text), _human("LATEST")],
+                system_prompt="",
+                llm=_llm("should not run"),
+                keep_recent=8,
+            )
+        finally:
+            set_model_id("")
+
+        assert result[0].content == text
+        assert all(not is_summary(message) for message in result)
+
+    @pytest.mark.asyncio
+    async def test_a_short_window_compacts_below_the_default_budget(self):
+        set_model_id("openai-api/gpt-4")
+        try:
+            result = await compact_session(
+                [_human("OLD-MARK" + ("a" * 20_000)), _human("LATEST")],
+                system_prompt="",
+                llm=_llm("short-window summary"),
+                keep_recent=1,
+            )
+        finally:
+            set_model_id("")
+
+        assert is_summary(result[0])
+        assert "short-window summary" in result[0].content
+        assert all("OLD-MARK" not in message.content for message in result)
+        assert result[-1].content == "LATEST"
+
+    @pytest.mark.asyncio
+    async def test_an_unknown_model_stays_on_the_default_budget(self):
+        set_model_id("ollama/qwen3")
+        try:
+            text = "KEEP-MARK" + ("x" * 20_000)
+            result = await compact_session(
+                [_human(text), _human("LATEST")],
+                system_prompt="",
+                llm=_llm("should not run"),
+                keep_recent=1,
+            )
+        finally:
+            set_model_id("")
+
+        assert result[0].content == text
+        assert all(not is_summary(message) for message in result)
+
+
+class TestSummaryPasses:
+    @pytest.mark.asyncio
+    async def test_two_passes_become_one_summary_without_an_omitted_note(self, monkeypatch):
+        monkeypatch.setattr(compact, "SUMMARIZER_TOKEN_BUDGET", 30)
+        sources = []
+
+        async def ainvoke(messages):
+            sources.append(messages[-1].content)
+            return AIMessage(content=f"part-{len(sources)}")
+
+        model = MagicMock()
+        model.ainvoke = ainvoke
+        older = _human("A-MARK" + ("a" * 70))
+        newer = _human("B-MARK" + ("b" * 70))
+        result = await compact_session(
+            [older, newer, _human("LATEST")],
+            system_prompt="",
+            llm=model,
+            token_budget=20,
+            keep_recent=1,
+        )
+
+        assert len(sources) == 2
+        assert "A-MARK" in sources[0]
+        assert "B-MARK" in sources[1]
+        summaries = [message for message in result if is_summary(message)]
+        assert len(summaries) == 1
+        assert OMITTED_NOTE not in summaries[0].content
+        assert "part-1" in summaries[0].content
+        assert "part-2" in summaries[0].content
+
+    @pytest.mark.asyncio
+    async def test_passes_stop_at_the_limit_and_note_the_omission(self, monkeypatch):
+        monkeypatch.setattr(compact, "SUMMARY_PASSES", 2)
+        monkeypatch.setattr(compact, "SUMMARIZER_TOKEN_BUDGET", 30)
+        sources = []
+
+        async def ainvoke(messages):
+            sources.append(messages[-1].content)
+            return AIMessage(content=f"part-{len(sources)}")
+
+        model = MagicMock()
+        model.ainvoke = ainvoke
+        oldest = _human("OLDEST-MARK" + ("a" * 70))
+        mid = _human("MID-MARK" + ("b" * 70))
+        newer = _human("NEW-MARK" + ("c" * 70))
+        result = await compact_session(
+            [oldest, mid, newer, _human("LATEST")],
+            system_prompt="",
+            llm=model,
+            token_budget=50,
+            keep_recent=1,
+        )
+
+        assert len(sources) == 2
+        assert all("OLDEST-MARK" not in source for source in sources)
+        assert "MID-MARK" in sources[0]
+        assert "NEW-MARK" in sources[1]
+        summaries = [message for message in result if is_summary(message)]
+        assert len(summaries) == 1
+        assert summaries[0].content.startswith(OMITTED_NOTE)
+
+    @pytest.mark.asyncio
+    async def test_a_failed_later_pass_drops_the_original_tail(self, monkeypatch):
+        monkeypatch.setattr(compact, "SUMMARIZER_TOKEN_BUDGET", 30)
+        calls = {"n": 0}
+
+        async def ainvoke(_messages):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                return AIMessage(content="   ")
+            return AIMessage(content="partial-summary")
+
+        model = MagicMock()
+        model.ainvoke = ainvoke
+        result = await compact_session(
+            [
+                _human("A-MARK" + ("a" * 70)),
+                _human("B-MARK" + ("b" * 70)),
+                _human("LATEST"),
+            ],
+            system_prompt="",
+            llm=model,
+            token_budget=20,
+            keep_recent=1,
+        )
+
+        assert calls["n"] == 2
+        texts = [message.content for message in result]
+        assert any(DROP_MARKER in text for text in texts)
+        assert all("partial-summary" not in text for text in texts)
+        assert all("A-MARK" not in text for text in texts)
+        assert any("LATEST" in text for text in texts)
+
+
+class TestEchoModelBudget:
+    @pytest.mark.asyncio
+    async def test_echo_compacts_a_short_window_below_the_default_budget(self, tmp_path):
+        agent_dir = _agent_dir(tmp_path, "openai-api/gpt-4")
+        with patch.dict(os.environ, {}, clear=True):
+            agent = RuntimeAgent(AgentConfig.from_path(str(agent_dir)), agent_path=str(agent_dir))
+            agent._rendered_system_prompt = lambda: ""
+            await agent.process_message(
+                "LATEST-USER",
+                session_id="short-1",
+                history=[{"role": "user", "text": "OLD-MARK" + ("a" * 20_000)}],
+            )
+
+        assert agent.graph is None
+        texts = [message.content for message in agent.session_histories["short-1"]]
+        assert any("LATEST-USER" in text for text in texts)
+        assert all("OLD-MARK" not in text for text in texts)
+        assert any(DROP_MARKER in text for text in texts)
+
+    @pytest.mark.asyncio
+    async def test_echo_keeps_a_session_inside_a_large_window(self, tmp_path):
+        agent_dir = _agent_dir(tmp_path, "xai/grok-4.7")
+        kept = "KEEP-MARK" + ("k" * 400_000)
+        with patch.dict(os.environ, {}, clear=True):
+            agent = RuntimeAgent(AgentConfig.from_path(str(agent_dir)), agent_path=str(agent_dir))
+            agent._rendered_system_prompt = lambda: ""
+            await agent.process_message(
+                "LATEST-USER",
+                session_id="wide-1",
+                history=[{"role": "user", "text": kept}],
+            )
+
+        assert agent.graph is None
+        texts = [message.content for message in agent.session_histories["wide-1"]]
+        assert any(text == kept for text in texts)
+        assert all(DROP_MARKER not in text for text in texts)
+        assert any("LATEST-USER" in text for text in texts)

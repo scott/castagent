@@ -24,11 +24,20 @@ from ..tools.glob import glob_tool
 from ..tools.files import edit_file, write_file
 from ..tools.web_fetch import web_fetch
 from ..tools.git import git_status, git_commit, git_push, git_log, git_diff, git_add
-from ..context.compact import compact_session, load_context, save_context, with_memory_prefix
+from ..context.compact import (
+    compact_session,
+    load_context,
+    save_context,
+    session_token_budget,
+    with_memory_prefix,
+)
 from ..tools.context_size import (
     context_size,
+    current_token_budget,
+    current_window,
     message_text,
     render_report,
+    set_model_id,
     set_system_prompt,
     trim_tool_hook,
     usage_metadata,
@@ -175,8 +184,9 @@ class RuntimeAgent:
         return prompt or ""
 
     def _remember_system_prompt(self) -> None:
-        """The context_size tool reads this on the current task."""
+        """The context_size tool reads these on the current task."""
         set_system_prompt(self._rendered_system_prompt())
+        set_model_id(self.config.model)
 
     def _load_configured_tools(self) -> None:
         """Built-in tools plus one tool per tool advertised by an MCP server.
@@ -356,6 +366,7 @@ class RuntimeAgent:
             messages,
             system_prompt=self._rendered_system_prompt(),
             llm=llm,
+            token_budget=session_token_budget(self.config.model),
         )
         self._store_history(session_id, prepared)
         save_context(self.agent_path, self._normalize_session_id(session_id), prepared)
@@ -564,7 +575,12 @@ class RuntimeAgent:
             messages = self.chat_history
         else:
             messages = self.session_histories.get(session_id) or []
-        return render_report(list(messages), self._rendered_system_prompt())
+        return render_report(
+            list(messages),
+            self._rendered_system_prompt(),
+            token_budget=current_token_budget(),
+            window=current_window(),
+        )
 
     def get_agent_card(self) -> Dict[str, Any]:
         """Return AgentCard for A2A discoverability."""

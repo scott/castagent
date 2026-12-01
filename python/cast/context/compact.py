@@ -2,6 +2,7 @@
 
 The visible chat is not this list. The list is what the model sees on the
 next turn: one summary of the older tail, then the latest messages verbatim.
+A long tail is summarized in a few passes and stored as that one summary.
 A failed summary drops the oldest messages instead. Tool results are trimmed
 separately, inside the turn, and are not stored here.
 """
@@ -24,9 +25,11 @@ from ..tools.context_size import (
     SUMMARIZER_TOKEN_BUDGET,
     SUMMARY_KIND,
     SUMMARY_KWARG,
+    SUMMARY_PASSES,
     SUMMARY_TIMEOUT_SECONDS,
     TOKEN_BUDGET,
     char_budget,
+    current_model_id,
     half_budget,
     is_summary,
     list_characters,
@@ -35,6 +38,7 @@ from ..tools.context_size import (
     over_budget,
     usage_metadata,
 )
+from ..tools.context_windows import budget_for_model
 
 DROP_MARKER = "Earlier turns were removed and a summary could not be made."
 OMITTED_NOTE = "The oldest part was not included in this summary."
@@ -91,26 +95,52 @@ def split_tail(
     return old, recent
 
 
-def _summarizer_source(old: list) -> tuple[str, bool]:
-    """Newest part of the old tail that fits in the summarizer budget."""
+def _summary_chunks(old: list, passes: int) -> tuple[list[str], bool]:
+    """Newest covered slices of the old tail, oldest slice first.
+
+    Each slice fits in one summarizer budget. An oversized message keeps its
+    newest characters only, and anything older than that is left out. When
+    the pass limit is reached, the rest of the tail is left out too.
+    """
     room = SUMMARIZER_TOKEN_BUDGET * 4
-    chosen: list[str] = []
+    if isinstance(room, bool) or not isinstance(room, int) or room < 1:
+        room = 1
+    if passes < 1:
+        passes = 1
+    # Newest chunk first. Blocks inside a chunk are newest first.
+    chunks: list[list[str]] = [[]]
     used = 0
     omitted = False
     for message in reversed(old):
-        role = message_role(message)
-        piece = message_text(message)
-        block = f"{role}: {piece}"
-        if used + len(block) > room and chosen:
+        block = f"{message_role(message)}: {message_text(message)}"
+        current = chunks[-1]
+        fits_here = not current or used + len(block) <= room
+        if not fits_here:
+            if len(chunks) >= passes:
+                omitted = True
+                break
+            chunks.append([])
+            used = 0
+            current = chunks[-1]
+        if len(block) > room:
+            current.append(block[-room:])
             omitted = True
             break
-        if len(block) > room and not chosen:
-            block = block[-room:]
-            omitted = True
-        chosen.append(block)
+        current.append(block)
         used += len(block)
-    chosen.reverse()
-    return "\n\n".join(chosen), omitted
+    chunks = [chunk for chunk in chunks if chunk]
+    sources = ["\n\n".join(reversed(chunk)) for chunk in reversed(chunks)]
+    return sources, omitted
+
+
+def session_token_budget(model_id: Optional[str] = None) -> int:
+    """Half of a known window. An unknown model uses TOKEN_BUDGET.
+
+    TOKEN_BUDGET is read here so a test can stand in a smaller limit.
+    """
+    if model_id is None:
+        model_id = current_model_id()
+    return budget_for_model(model_id, TOKEN_BUDGET)
 
 
 def _truncate_message(message: Any, room: int) -> Any:
@@ -219,6 +249,33 @@ async def _call_summarizer(llm: Any, source: str, omitted: bool) -> Optional[str
     return text
 
 
+def _pass_limit() -> int:
+    """How many summarizer calls this compaction may make. Read at call time."""
+    passes = SUMMARY_PASSES
+    if isinstance(passes, bool) or not isinstance(passes, int) or passes < 1:
+        return 1
+    return passes
+
+
+async def _summarize_tail(llm: Any, old: list) -> Optional[str]:
+    """Summarize the newest covered part of the old tail into one text.
+
+    Each pass covers one summarizer budget. The oldest covered pass carries
+    the omitted note when anything was left out. A failed pass returns None
+    so the caller can drop the original tail instead of storing a fragment.
+    """
+    sources, omitted = _summary_chunks(old, _pass_limit())
+    if not sources:
+        return None
+    parts: list[str] = []
+    for index, source in enumerate(sources):
+        text = await _call_summarizer(llm, source, omitted and index == 0)
+        if not text:
+            return None
+        parts.append(text)
+    return "\n\n".join(parts)
+
+
 async def compact_session(
     messages: list,
     *,
@@ -231,9 +288,10 @@ async def compact_session(
 
     llm is the agent's model. None uses the drop path and does not call a model.
     Budgets are read at call time so tests can stand in smaller limits.
+    When token_budget is omitted, a listed model uses half of its window.
     """
     if token_budget is None:
-        token_budget = TOKEN_BUDGET
+        token_budget = session_token_budget()
     if keep_recent is None:
         keep_recent = KEEP_RECENT
     messages = list(messages or [])
@@ -247,8 +305,7 @@ async def compact_session(
     )
     if not old or llm is None:
         return drop_until_fit(messages, system_prompt, token_budget=token_budget)
-    source, omitted = _summarizer_source(old)
-    text = await _call_summarizer(llm, source, omitted) if source else None
+    text = await _summarize_tail(llm, old)
     if not text:
         return drop_until_fit(messages, system_prompt, token_budget=token_budget)
     return _shrink_summary(summary_message(text), recent, system_prompt, token_budget)
