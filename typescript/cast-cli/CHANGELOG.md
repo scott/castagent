@@ -1,5 +1,11 @@
 # cast-cli
 
+## 2.9.0
+
+### Minor Changes
+
+- 25154fe: Stop one in-progress chat stream with task/cancel.
+
 ## 2.8.1
 
 ### Patch Changes
