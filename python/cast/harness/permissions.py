@@ -172,6 +172,12 @@ class ApprovalBroker:
         future.set_result(bool(approved))
         return True
 
+    def cancel_waits(self) -> None:
+        """Wake every ask so the turn can end. The tool does not run."""
+        for future in list(self._pending.values()):
+            if not future.done():
+                future.cancel()
+
 
 class PermissionGate:
     """Decide whether one tool call may run."""

@@ -122,7 +122,8 @@ Levels:
   selected. Up and down move, Enter confirms, and ESC denies and returns
   focus to the input. The tool runs only after Approve. A headless
   `message/send` has no modal, so an `ask` call returns an error and does
-  not run.
+  not run. A streaming `ask` waits until `permission/respond`. `task/cancel`
+  on that stream ends the wait, and the tool does not run.
 - `deny`: the tool call returns an error and is never executed.
 
 A level other than these three is treated as `deny`. `cast update
