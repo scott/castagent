@@ -1,7 +1,8 @@
 """Report the size of the model context for the current turn.
 
 The report is counts only. It does not quote messages, tool output, or secrets.
-Compaction uses the same character count.
+Compaction uses the same character count. The budget is half of a listed
+model window, or TOKEN_BUDGET when the model is not listed.
 """
 
 from __future__ import annotations
@@ -14,9 +15,11 @@ from langchain_core.tools import tool
 from langgraph.prebuilt import InjectedState
 from typing_extensions import Annotated
 
+from .context_windows import budget_for_model, window_for_model
+
 # One estimated token is four characters. This is not a provider count.
 CHARS_PER_TOKEN = 4
-# Compact when the system prompt plus the stored session is over this estimate.
+# Estimated tokens when the selected model has no listed window.
 TOKEN_BUDGET = 80_000
 # Keep this many of the latest user and assistant messages verbatim.
 KEEP_RECENT = 8
@@ -26,9 +29,14 @@ TOOL_RESULT_HEAD = 8_000
 TOOL_RESULT_TAIL = 8_000
 # The summarizer reads at most this many estimated tokens of the old tail.
 SUMMARIZER_TOKEN_BUDGET = 40_000
+# One compaction may call the summarizer this many times. The passes are
+# stored as one summary. Read at call time so tests can stand in a smaller cap.
+SUMMARY_PASSES = 3
 SUMMARY_TIMEOUT_SECONDS = 60
 # Persisted context files larger than this are not written.
-CONTEXT_FILE_MAX_BYTES = 1 << 20
+# 4 MB holds half of a 1,000,000 token window, counted as characters divided
+# by 4, plus the JSON wrapper. It stays under the replace-machine copy cap.
+CONTEXT_FILE_MAX_BYTES = 4 << 20
 REPORT_MAX_CHARS = 2048
 
 SUMMARY_KIND = "summary"
@@ -37,6 +45,7 @@ TOOL_CUT_NOTE = "\n[middle of this tool result was cut]\n"
 SUMMARY_KWARG = "cast_context"
 
 _system_prompt: ContextVar[str] = ContextVar("cast_system_prompt", default="")
+_model_id: ContextVar[str] = ContextVar("cast_model_id", default="")
 
 
 def set_system_prompt(text: str) -> None:
@@ -46,6 +55,25 @@ def set_system_prompt(text: str) -> None:
 
 def current_system_prompt() -> str:
     return _system_prompt.get()
+
+
+def set_model_id(model_id: Optional[str]) -> None:
+    """Remember the selected model for a context_size call on this task."""
+    _model_id.set(model_id if isinstance(model_id, str) else "")
+
+
+def current_model_id() -> str:
+    return _model_id.get()
+
+
+def current_window() -> Optional[int]:
+    """Listed window for the model remembered on this task."""
+    return window_for_model(current_model_id())
+
+
+def current_token_budget() -> int:
+    """Half of the listed window, or TOKEN_BUDGET. Read at call time."""
+    return budget_for_model(current_model_id(), TOKEN_BUDGET)
 
 
 def char_budget(token_budget: int = TOKEN_BUDGET) -> int:
@@ -191,6 +219,7 @@ def render_report(
     system_prompt: str = "",
     *,
     token_budget: int = TOKEN_BUDGET,
+    window: Optional[int] = None,
 ) -> str:
     """Plain-text size report. Message bodies are not included."""
     visible, cut = trim_tool_messages(list(messages or []))
@@ -203,6 +232,8 @@ def render_report(
         f"estimate: about {estimate} tokens (characters divided by 4)",
         f"budget: {token_budget} tokens",
     ]
+    if isinstance(window, int) and not isinstance(window, bool) and window >= 2:
+        lines.append(f"window: {window} tokens")
     summary = next((message for message in visible if is_summary(message)), None)
     if summary is not None:
         lines.append(f"summary: {len(message_text(summary))} characters")
@@ -231,14 +262,21 @@ def context_size(state: Annotated[dict, InjectedState]) -> str:
 
     Takes no arguments. Returns counts for the messages already in this turn:
     how many there are, how many characters they hold, an estimate in tokens
-    (characters divided by 4), the budget, a summary size when an earlier
-    part of the conversation was compacted, the previous model call's input
-    token count when the provider sent one, the largest message's role and
-    size, and the system prompt size. Oversized tool results are counted
-    in their cut form. The report does not quote the conversation and does
-    not include its own result.
+    (characters divided by 4), the budget for the selected model, a summary
+    size when an earlier part of the conversation was compacted, the previous
+    model call's input token count when the provider sent one, the largest
+    message's role and size, and the system prompt size. The budget is half
+    of the model's context window when that window is listed, and 80,000
+    estimated tokens otherwise. Oversized tool results are counted in their
+    cut form. The report does not quote the conversation and does not include
+    its own result.
     """
     messages = []
     if isinstance(state, dict):
         messages = state.get("messages") or []
-    return render_report(list(messages), current_system_prompt())
+    return render_report(
+        list(messages),
+        current_system_prompt(),
+        token_budget=current_token_budget(),
+        window=current_window(),
+    )

@@ -9,14 +9,18 @@ from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, Too
 from cast.agent.base import AgentConfig
 from cast.agent.runtime import RuntimeAgent
 from cast.harness.permissions import DENY, PermissionGate, guard_tool, permission_denied_message
+import cast.tools.context_size as context_size_module
 from cast.tools.context_size import (
     context_size,
+    current_token_budget,
     list_characters,
     render_report,
+    set_model_id,
     set_system_prompt,
     trim_tool_message,
     usage_metadata,
 )
+from cast.tools.context_windows import budget_for_model, window_for_model
 
 
 SECRET = "UNIQUE-SECRET-PHRASE"
@@ -263,3 +267,89 @@ class TestRuntimeWiring:
         assert SECRET not in report
         assert "characters: " in report
         assert "system_prompt: " in report
+        assert "budget: 80000 tokens" in report
+        assert "window:" not in report
+
+
+def _agent_dir(tmp_path, model):
+    agent_dir = tmp_path / "demo-agent"
+    agent_dir.mkdir()
+    (agent_dir / "agent.yaml").write_text(f"""
+name: test-agent
+version: "1.0"
+description: "A test agent"
+brain:
+  model: {model}
+  instructions_file: instructions.md
+tools:
+  builtin:
+    - bash
+  mcp: []
+  custom: []
+""")
+    (agent_dir / "instructions.md").write_text("Be brief.")
+    return str(agent_dir)
+
+
+class TestModelWindow:
+    def test_known_windows_use_half_and_unknown_models_stay_at_the_default(self):
+        assert window_for_model("xai/grok-4.7") == 500_000
+        assert budget_for_model("xai/grok-4.7", 80_000) == 250_000
+        assert window_for_model("openrouter/anthropic/claude-sonnet-4.6") == 1_000_000
+        assert budget_for_model("anthropic-api/claude-sonnet-5-5", 80_000) == 500_000
+        assert window_for_model("gemini/gemini-3.8-flash") == 1_048_576
+        assert budget_for_model("gemini/gemini-3.8-flash", 80_000) == 524_288
+        assert window_for_model("digitalocean/deepseek-v4.1-flash") == 1_048_576
+        assert window_for_model("openai-api/gpt-4o") == 128_000
+        assert budget_for_model("openai-api/gpt-4o", 80_000) == 64_000
+        assert window_for_model("openai-api/gpt-4") == 8191
+        assert budget_for_model("openai-api/gpt-4", 80_000) == 4095
+        assert budget_for_model("openrouter/x-ai/grok-4.20", 80_000) == 1_000_000
+
+        assert window_for_model("ollama/qwen3") is None
+        assert budget_for_model("ollama/qwen3", 80_000) == 80_000
+        assert window_for_model("xai/grok-4.20-0309-reasoning") is None
+        assert budget_for_model("xai/grok-4.20-0309-reasoning", 80_000) == 80_000
+        assert window_for_model("openrouter/minimax/minimax-m2") is None
+        assert window_for_model("digitalocean/deepseek-3.2") is None
+        assert window_for_model("digitalocean/llama3.3-70b-instruct") is None
+        assert window_for_model(None) is None
+        assert budget_for_model("", 80_000) == 80_000
+
+    def test_a_patched_default_applies_only_to_an_unknown_model(self, monkeypatch):
+        monkeypatch.setattr(context_size_module, "TOKEN_BUDGET", 123)
+
+        set_model_id("ollama/llama3.1")
+        try:
+            assert current_token_budget() == 123
+            set_model_id("xai/grok-4.7")
+            assert current_token_budget() == 250_000
+        finally:
+            set_model_id("")
+
+    def test_the_tool_prints_the_model_budget_and_omits_an_unknown_window(self):
+        set_model_id("openai-api/gpt-4")
+        try:
+            known = context_size.invoke({"state": {"messages": []}})
+        finally:
+            set_model_id("")
+        assert "budget: 4095 tokens" in known
+        assert "window: 8191 tokens" in known
+
+        set_model_id("ollama/qwen3")
+        try:
+            unknown = context_size.invoke({"state": {"messages": []}})
+        finally:
+            set_model_id("")
+        assert "budget: 80000 tokens" in unknown
+        assert "window:" not in unknown
+
+    def test_echo_report_uses_the_selected_model_budget(self, tmp_path):
+        agent_dir = _agent_dir(tmp_path, "xai/grok-4.7")
+        with patch.dict(os.environ, {}, clear=True):
+            agent = RuntimeAgent(AgentConfig.from_path(agent_dir), agent_path=agent_dir)
+            report = agent.context_report()
+
+        assert agent.graph is None
+        assert "budget: 250000 tokens" in report
+        assert "window: 500000 tokens" in report
