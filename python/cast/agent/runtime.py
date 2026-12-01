@@ -24,6 +24,7 @@ from ..tools.glob import glob_tool
 from ..tools.files import edit_file, write_file
 from ..tools.web_fetch import web_fetch
 from ..tools.git import git_status, git_commit, git_push, git_log, git_diff, git_add
+from ..tools.context_size import context_size, render_report, set_system_prompt, usage_metadata
 
 def _chunk_text(msg: Any) -> str:
     """Text from one streamed model chunk. Tool messages contribute nothing."""
@@ -56,6 +57,7 @@ BUILTIN_TOOLS = {
     "git_log": git_log,
     "git_diff": git_diff,
     "git_add": git_add,
+    "context_size": context_size,
 }
 
 
@@ -107,16 +109,54 @@ class RuntimeAgent:
         for session in sessions:
             session.close()
 
-    def _load_configured_tools(self) -> None:
-        """Built-in tools plus one tool per tool advertised by an MCP server."""
-        builtin_tool_names = self.config.tools.get("builtin", [])
-        if not isinstance(builtin_tool_names, list):
-            builtin_tool_names = []
-        builtin = [
-            BUILTIN_TOOLS[name]
-            for name in builtin_tool_names
+    def _configured_builtin_names(self) -> list:
+        """agent.yaml tools.builtin entries that name a real built-in."""
+        raw = self.config.tools.get("builtin", [])
+        if not isinstance(raw, list):
+            return []
+        return [
+            name
+            for name in raw
             if isinstance(name, str) and name in BUILTIN_TOOLS
         ]
+
+    def _tools_config_is_mapping(self) -> bool:
+        """A list under tools is ignored. It does not gain built-ins."""
+        raw = self.config.config.get("tools", {})
+        return isinstance(raw, dict)
+
+    def _builtin_names(self) -> list:
+        """Built-ins for the graph. context_size is always included."""
+        names = self._configured_builtin_names()
+        if "context_size" not in names:
+            names.append("context_size")
+        return names
+
+    def _rendered_system_prompt(self) -> str:
+        """Instructions, plus how persistent memory is stored when enabled."""
+        prompt = self.config.rendered_prompt() or ""
+        if self.memory is not None and self.memory.enabled:
+            prompt = append_persistent_memory_instructions(
+                prompt,
+                permissions=self.config.permissions,
+            )
+        return prompt or ""
+
+    def _remember_system_prompt(self) -> None:
+        """The context_size tool reads this on the current task."""
+        set_system_prompt(self._rendered_system_prompt())
+
+    def _load_configured_tools(self) -> None:
+        """Built-in tools plus one tool per tool advertised by an MCP server.
+
+        context_size is loaded even when agent.yaml omits it. A tools value
+        that is not a mapping still loads nothing.
+        """
+        if self._tools_config_is_mapping():
+            builtin_tool_names = self._builtin_names()
+        else:
+            builtin_tool_names = []
+        builtin = [BUILTIN_TOOLS[name] for name in builtin_tool_names]
         used_names = {tool.name for tool in builtin}
         try:
             sessions, mcp_tools = load_mcp_tools(
@@ -181,26 +221,16 @@ class RuntimeAgent:
             # web_fetch, which default to ask.
             # MCP tools use the registered name and are deny until that name,
             # `mcp`, or `*` is set.
-            builtin_tool_names = self.config.tools.get("builtin", [])
-            if not isinstance(builtin_tool_names, list):
-                builtin_tool_names = []
             guarded = [
                 guard_tool(BUILTIN_TOOLS[name], name, self.permission_gate)
-                for name in builtin_tool_names
-                if isinstance(name, str) and name in BUILTIN_TOOLS
+                for name in self._builtin_names()
             ]
             guarded.extend(
                 guard_tool(tool, tool.name, self.permission_gate, origin=MCP_ORIGIN)
                 for tool in self.mcp_tools
             )
-            
-            # Instructions, plus how persistent memory is stored when enabled.
-            prompt = self.config.rendered_prompt()
-            if self.memory is not None and self.memory.enabled:
-                prompt = append_persistent_memory_instructions(
-                    prompt,
-                    permissions=self.config.permissions,
-                )
+
+            prompt = self._rendered_system_prompt()
             self.graph = create_react_agent(
                 model=self.llm,
                 tools=guarded,
@@ -292,6 +322,7 @@ class RuntimeAgent:
         
         # Save an explicit remember request before the model can refuse.
         self.memory.remember_explicit(message)
+        self._remember_system_prompt()
 
         # If no LLM available, use echo mode
         if self.graph is None:
@@ -351,6 +382,7 @@ class RuntimeAgent:
         
         # Save an explicit remember request before the model can refuse.
         self.memory.remember_explicit(message)
+        self._remember_system_prompt()
 
         # If no LLM available, use echo mode with streaming simulation
         if self.graph is None:
@@ -392,6 +424,7 @@ class RuntimeAgent:
         broker, so the HTTP handler can emit them while the tool waits.
         """
         full_content = ""
+        usage = None
         try:
             async for msg, _metadata in self.graph.astream(
                 {"messages": messages},
@@ -401,8 +434,16 @@ class RuntimeAgent:
                 if text:
                     full_content += text
                     await events.put(("text", text))
+                # The last chunk that carries usage wins. Earlier chunks
+                # often omit it. The next turn's context_size report reads this.
+                chunk_usage = usage_metadata(msg)
+                if chunk_usage is not None:
+                    usage = chunk_usage
             # The list is the live session history. Appending keeps the reply.
-            messages.append(AIMessage(content=full_content))
+            if usage is not None:
+                messages.append(AIMessage(content=full_content, usage_metadata=usage))
+            else:
+                messages.append(AIMessage(content=full_content))
             asyncio.create_task(
                 self.memory.record(message, full_content, f"stream_exchange_{len(messages)//2}")
             )
@@ -447,6 +488,16 @@ class RuntimeAgent:
         env_name = self._llm_env_var()
         return f"You said: {message}\n\n(I'm a demo agent - set {env_name} for full LLM capabilities)"
     
+    def context_report(self, session_id: Optional[str] = None) -> str:
+        """Size of the in-process session. Echo mode has no graph to call the tool."""
+        self._remember_system_prompt()
+        session_id = self._normalize_session_id(session_id)
+        if session_id is None:
+            messages = self.chat_history
+        else:
+            messages = self.session_histories.get(session_id) or []
+        return render_report(list(messages), self._rendered_system_prompt())
+
     def get_agent_card(self) -> Dict[str, Any]:
         """Return AgentCard for A2A discoverability."""
         return {

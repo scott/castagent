@@ -250,9 +250,11 @@ tools:
         config = AgentConfig(str(agent_dir))
         agent = RuntimeAgent(config)
         
-        # Verify tools are loaded
-        assert len(agent.tools) == 3
+        # Verify tools are loaded. context_size is registered even when
+        # agent.yaml does not list it.
+        assert len(agent.tools) == 4
         tool_names = [t.name for t in agent.tools]
         assert "bash_tool" in tool_names
         assert "read_tool" in tool_names
         assert "glob_tool" in tool_names
+        assert "context_size" in tool_names

@@ -7,6 +7,7 @@ from cast.agent.runtime import RuntimeAgent, BUILTIN_TOOLS
 from cast.tools.bash import bash_tool
 from cast.tools.read import read_tool
 from cast.tools.glob import glob_tool
+from cast.tools.context_size import context_size
 
 
 @pytest.fixture
@@ -284,10 +285,11 @@ class TestRuntimeAgentLLMMode:
         with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
             agent = RuntimeAgent(agent_config)
 
-            assert len(agent.tools) == 3
+            assert len(agent.tools) == 4
             assert bash_tool in agent.tools
             assert read_tool in agent.tools
             assert glob_tool in agent.tools
+            assert context_size in agent.tools
 
     @patch("cast.agent.runtime.get_provider")
     @patch("cast.agent.runtime.create_react_agent")
@@ -322,10 +324,16 @@ class TestRuntimeAgentLLMMode:
         with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
             agent = RuntimeAgent(config)
 
-        assert agent.tools == [bash_tool, read_tool, glob_tool]
+        assert agent.tools == [bash_tool, read_tool, glob_tool, context_size]
         loaded = mock_create_react_agent.call_args.kwargs["tools"]
         # The graph runs permission-guarded copies. Custom entries stay off that list.
-        assert [tool.name for tool in loaded] == ["bash_tool", "read_tool", "glob_tool"]
+        # context_size is registered even when agent.yaml omits it.
+        assert [tool.name for tool in loaded] == [
+            "bash_tool",
+            "read_tool",
+            "glob_tool",
+            "context_size",
+        ]
         assert all(tool is not raw for tool, raw in zip(loaded, agent.tools))
 
     @patch("cast.agent.runtime.get_provider")
@@ -612,7 +620,12 @@ class TestRuntimeAgentTools:
             agent = RuntimeAgent(agent_config)
 
             assert agent.graph is None
-            assert [tool.name for tool in agent.tools] == ["bash_tool", "read_tool", "glob_tool"]
+            assert [tool.name for tool in agent.tools] == [
+                "bash_tool",
+                "read_tool",
+                "glob_tool",
+                "context_size",
+            ]
 
     def test_tools_list_does_not_drop_into_echo_mode(self, tmp_path, capsys):
         """A flat tools list must not be reported as an OpenRouter failure."""

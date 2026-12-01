@@ -17,6 +17,7 @@ from cast.agent.runtime import RuntimeAgent, BUILTIN_TOOLS
 from cast.tools.bash import bash_tool
 from cast.tools.read import read_tool
 from cast.tools.glob import glob_tool
+from cast.tools.context_size import context_size
 
 
 @pytest.fixture
@@ -150,10 +151,11 @@ class TestRuntimeAgentLLMMode:
         with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
             agent = RuntimeAgent(agent_config)
             
-            assert len(agent.tools) == 3
+            assert len(agent.tools) == 4
             assert bash_tool in agent.tools
             assert read_tool in agent.tools
             assert glob_tool in agent.tools
+            assert context_size in agent.tools
     
     @patch("cast.agent.runtime.get_provider")
     @patch("cast.agent.runtime.create_react_agent")
