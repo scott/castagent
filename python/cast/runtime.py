@@ -93,10 +93,14 @@ def stream_cursor(params: Any) -> tuple[Optional[str], int]:
     return raw_id, offset
 
 
+_DONE_EVENT = "data: [DONE]\n\n"
+
+
 class _StreamRun:
     def __init__(self) -> None:
         self.events: List[str] = []
         self.done = False
+        self.cancelled = False
         self.error: Optional[BaseException] = None
         self.changed = asyncio.Event()
         self.generation = 0
@@ -110,11 +114,14 @@ class StreamHub:
     The MicroVM edge closes each response on a wall clock. Followers come
     and go. Closing one does not cancel the producer. A second follow with
     the same id yields only the events after `offset`.
+    `cancel` stops that one producer. A later follow of the same id does
+    not start the reply again.
     """
 
     def __init__(self, ttl: float = STREAM_RESUME_TTL) -> None:
         self._ttl = ttl
         self._runs: Dict[str, _StreamRun] = {}
+        self._cancelled: set[str] = set()
 
     def _purge(self) -> None:
         now = time.monotonic()
@@ -133,7 +140,10 @@ class StreamHub:
                 run.generation += 1
                 run.changed.set()
         except asyncio.CancelledError:
-            run.error = asyncio.CancelledError()
+            if run.cancelled:
+                self._append_done(run)
+            else:
+                run.error = asyncio.CancelledError()
             raise
         except Exception as exc:
             run.error = exc
@@ -142,6 +152,34 @@ class StreamHub:
             run.finished_at = time.monotonic()
             run.generation += 1
             run.changed.set()
+
+    def _append_done(self, run: _StreamRun) -> None:
+        if run.events and run.events[-1] == _DONE_EVENT:
+            return
+        run.events.append(_DONE_EVENT)
+        run.generation += 1
+        run.changed.set()
+
+    async def cancel(self, stream_id: str) -> bool:
+        """Stop one producer. Unknown, finished, and second calls return False.
+
+        Other streams keep running. Closing a follower does not call this.
+        """
+        self._purge()
+        run = self._runs.get(stream_id)
+        if run is None or run.done or run.cancelled:
+            return False
+        producer = run.producer
+        if producer is None or producer.done():
+            return False
+        run.cancelled = True
+        self._cancelled.add(stream_id)
+        producer.cancel()
+        try:
+            await producer
+        except asyncio.CancelledError:
+            pass
+        return True
 
     async def follow(
         self,
@@ -156,6 +194,10 @@ class StreamHub:
         A quiet wait yields `keepalive` and leaves the producer running.
         """
         self._purge()
+        if stream_id in self._cancelled and stream_id not in self._runs:
+            yield stream_resume_marker(stream_id)
+            yield _DONE_EVENT
+            return
         run = self._runs.get(stream_id)
         if run is None:
             run = _StreamRun()
@@ -343,6 +385,8 @@ class A2AServer:
                 return self._handle_permission_respond(msg_id, params)
             elif method == "task/get":
                 return await self._handle_task_get(msg_id, params)
+            elif method == "task/cancel":
+                return await self._handle_task_cancel(msg_id, params)
             else:
                 return self._make_error_response(
                     msg_id, JSONRPC_METHOD_NOT_FOUND, f"Method '{method}' not found"
@@ -433,6 +477,24 @@ class A2AServer:
             "jsonrpc": "2.0",
             "id": msg_id,
             "result": {"status": "completed"},
+        }
+
+    async def _handle_task_cancel(self, msg_id: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Stop one streamId. A missing or finished id is a JSON-RPC error.
+
+        A second cancel returns that same error. The call is not a stream.
+        """
+        if not isinstance(params, dict):
+            return self._make_error_response(msg_id, JSONRPC_INVALID_PARAMS, "'params' must be an object")
+        stream_id = params.get("id")
+        if not isinstance(stream_id, str) or _STREAM_ID_RE.fullmatch(stream_id) is None:
+            return self._make_error_response(msg_id, JSONRPC_INVALID_PARAMS, "'id' must be a stream id")
+        if not await self.stream_hub.cancel(stream_id):
+            return self._make_error_response(msg_id, JSONRPC_INVALID_PARAMS, "No running task")
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {"ok": True},
         }
 
     async def handle_streaming_request(self, request: Dict[str, Any]) -> AsyncGenerator[str, None]:

@@ -851,6 +851,194 @@ class TestStreamResume:
         await asyncio.wait_for(cancelled.wait(), timeout=1)
 
 
+class TestTaskCancel:
+    """task/cancel stops one streamId. A dropped client does not."""
+
+    def _send(self, stream_id: str, offset: int = 0) -> dict:
+        return {
+            "jsonrpc": "2.0",
+            "id": "1",
+            "method": "message/send",
+            "params": {
+                "message": {"parts": [{"kind": "text", "text": "hello"}]},
+                "metadata": {"streamId": stream_id, "streamOffset": offset},
+            },
+        }
+
+    @pytest.mark.asyncio
+    async def test_cancel_stops_further_tokens(self):
+        calls = 0
+        release = asyncio.Event()
+
+        async def events():
+            nonlocal calls
+            calls += 1
+            yield "data: one\n\n"
+            await release.wait()
+            yield "data: two\n\n"
+            yield "data: [DONE]\n\n"
+
+        hub = StreamHub()
+        gen = hub.follow("s1", 0, events, interval=0.05, keepalive=": keepalive\n\n")
+        assert await asyncio.wait_for(gen.__anext__(), timeout=1) == ": cast-stream s1\n\n"
+        assert await asyncio.wait_for(gen.__anext__(), timeout=1) == "data: one\n\n"
+        assert await hub.cancel("s1") is True
+        rest = []
+        async for chunk in gen:
+            if chunk.startswith(": "):
+                continue
+            rest.append(chunk)
+        assert rest == ["data: [DONE]\n\n"]
+        assert calls == 1
+        release.set()
+        again = []
+        async for chunk in hub.follow("s1", 0, events, interval=1, keepalive=": k\n\n"):
+            if chunk.startswith(": "):
+                continue
+            again.append(chunk)
+        assert calls == 1
+        assert "data: two\n\n" not in again
+        assert again[-1] == "data: [DONE]\n\n"
+
+    @pytest.mark.asyncio
+    async def test_second_cancel_unknown_id_and_the_other_stream(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def events():
+            yield "data: one\n\n"
+            started.set()
+            await release.wait()
+            yield "data: [DONE]\n\n"
+
+        hub = StreamHub()
+        first = hub.follow("s1", 0, events, interval=1, keepalive=": k\n\n")
+        second = hub.follow("s2", 0, events, interval=1, keepalive=": k\n\n")
+        assert await asyncio.wait_for(first.__anext__(), timeout=1)
+        assert await asyncio.wait_for(first.__anext__(), timeout=1) == "data: one\n\n"
+        assert await asyncio.wait_for(second.__anext__(), timeout=1)
+        assert await asyncio.wait_for(second.__anext__(), timeout=1) == "data: one\n\n"
+        await asyncio.wait_for(started.wait(), timeout=1)
+        assert await hub.cancel("s1") is True
+        assert await hub.cancel("s1") is False
+        assert await hub.cancel("missing") is False
+        release.set()
+        tail = []
+        async for chunk in second:
+            if chunk.startswith(": "):
+                continue
+            tail.append(chunk)
+        assert tail == ["data: [DONE]\n\n"]
+        assert not hub._runs["s2"].cancelled
+
+    @pytest.mark.asyncio
+    async def test_closing_the_client_does_not_cancel_the_producer(self, a2a_server):
+        calls = 0
+        release = asyncio.Event()
+
+        async def fake(_request):
+            nonlocal calls
+            calls += 1
+            yield "data: one\n\n"
+            await release.wait()
+            yield "data: [DONE]\n\n"
+
+        a2a_server.handle_streaming_request = fake
+        gen = a2a_server.iter_chat_stream(self._send("s1"))
+        assert await asyncio.wait_for(gen.__anext__(), timeout=1) == ": cast-stream s1\n\n"
+        assert "one" in await asyncio.wait_for(gen.__anext__(), timeout=1)
+        await gen.aclose()
+        run = a2a_server.stream_hub._runs["s1"]
+        assert run.producer is not None
+        assert not run.producer.done()
+        assert not run.cancelled
+        refused = await a2a_server.handle_request({
+            "jsonrpc": "2.0",
+            "id": "c",
+            "method": "task/cancel",
+            "params": {"id": "nope"},
+        })
+        assert refused["error"]["code"] == JSONRPC_INVALID_PARAMS
+        assert refused["error"]["message"] == "No running task"
+        release.set()
+        await asyncio.wait_for(run.producer, timeout=1)
+        assert calls == 1
+
+    @pytest.mark.asyncio
+    async def test_cancel_ends_a_permission_wait_and_keeps_partial_text(self, temp_agent_dir):
+        from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
+
+        seen = {}
+
+        async def astream(_payload, stream_mode=None):
+            yield AIMessageChunk(content="Hello"), {}
+            await seen["agent"].approval_broker.request("bash", {"command": "date"})
+            yield AIMessageChunk(content=" AFTER"), {}
+
+        with (
+            patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}),
+            patch("cast.agent.runtime.get_provider") as get_provider,
+            patch("cast.agent.runtime.create_react_agent") as create_graph,
+        ):
+            provider = MagicMock()
+            provider.is_available.return_value = True
+            provider.create_llm.return_value = MagicMock()
+            provider.env_var = "OPENROUTER_API_KEY"
+            provider.name = "OpenRouter"
+            get_provider.return_value = provider
+            graph = MagicMock()
+            graph.astream = astream
+            create_graph.return_value = graph
+            agent = RuntimeAgent(AgentConfig(temp_agent_dir), agent_path=temp_agent_dir)
+            agent.memory.format_memories = MagicMock(return_value="")
+            agent.memory.record = AsyncMock(return_value=None)
+            seen["agent"] = agent
+            server = A2AServer(agent, port=0)
+            request = {
+                "jsonrpc": "2.0",
+                "id": "1",
+                "method": "message/send",
+                "params": {
+                    "message": {"parts": [{"kind": "text", "text": "hello"}]},
+                    "metadata": {"streamId": "run-1", "sessionId": "sess-1"},
+                },
+            }
+            gen = server.iter_chat_stream(request)
+            saw_permission = False
+            async for chunk in gen:
+                if "permissionRequest" in chunk:
+                    saw_permission = True
+                    break
+            assert saw_permission
+            cancelled = await server.handle_request({
+                "jsonrpc": "2.0",
+                "id": "c",
+                "method": "task/cancel",
+                "params": {"id": "run-1"},
+            })
+            assert cancelled["result"]["ok"] is True
+            rest = []
+            async for chunk in gen:
+                if chunk.startswith(": "):
+                    continue
+                rest.append(chunk)
+            assert all("AFTER" not in chunk for chunk in rest)
+            assert rest[-1] == "data: [DONE]\n\n"
+            again = await server.handle_request({
+                "jsonrpc": "2.0",
+                "id": "c2",
+                "method": "task/cancel",
+                "params": {"id": "run-1"},
+            })
+            assert again["error"]["message"] == "No running task"
+            agent.memory.record.assert_not_called()
+            history = agent.session_histories["sess-1"]
+            assert any(isinstance(item, HumanMessage) for item in history)
+            partials = [item.content for item in history if isinstance(item, AIMessage)]
+            assert partials == ["Hello"]
+            assert agent.approval_broker._pending == {}
+
+
 class TestA2AServerErrors:
     """Tests for A2A error handling."""
 

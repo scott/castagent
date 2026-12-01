@@ -383,6 +383,29 @@ class RuntimeAgent:
         usage: Optional[dict],
     ) -> None:
         """Append the assistant text to the prepared list. Tool transcripts stay out."""
+        self._store_reply(session_id, stored, reply, usage)
+
+    def _keep_partial(
+        self,
+        session_id: Optional[str],
+        stored: list,
+        reply: str,
+    ) -> None:
+        """Keep partial assistant text so the next prompt still has it.
+
+        The exchange is not a finished turn and is not written to memory.
+        """
+        if not reply or not reply.strip():
+            return
+        self._store_reply(session_id, stored, reply, None)
+
+    def _store_reply(
+        self,
+        session_id: Optional[str],
+        stored: list,
+        reply: str,
+        usage: Optional[dict],
+    ) -> None:
         if usage is not None:
             stored.append(AIMessage(content=reply, usage_metadata=usage))
         else:
@@ -460,8 +483,14 @@ class RuntimeAgent:
         # If no LLM available, use echo mode with streaming simulation
         if self.graph is None:
             reply = self._echo_response(message)
-            async for chunk in self._echo_response_stream(message):
-                yield chunk
+            parts: List[str] = []
+            try:
+                async for chunk in self._echo_response_stream(message):
+                    parts.append(chunk)
+                    yield chunk
+            except asyncio.CancelledError:
+                self._keep_partial(session_id, stored, "".join(parts))
+                raise
             self._finish_turn(session_id, stored, reply, None)
             return
 
@@ -484,13 +513,16 @@ class RuntimeAgent:
                 elif kind == "done":
                     return
         finally:
-            self.approval_broker.detach()
+            # Wake a permission wait before detach can resolve it as a denial.
+            # The graph task then stops, and the exchange is not finished.
+            self.approval_broker.cancel_waits()
             if task is not None and not task.done():
                 task.cancel()
                 try:
                     await task
                 except asyncio.CancelledError:
                     pass
+            self.approval_broker.detach()
 
     async def _pump_graph_stream(
         self,
@@ -528,6 +560,7 @@ class RuntimeAgent:
             )
             await events.put(("done", None))
         except asyncio.CancelledError:
+            self._keep_partial(session_id, stored, full_content)
             raise
         except Exception as exc:
             await events.put(("error", str(exc)))

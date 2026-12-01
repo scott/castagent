@@ -157,7 +157,16 @@ EOF
 
 `message/send` needs `params.message` with `role` and `parts`. An empty
 `params` object returns JSON-RPC `-32602`, "No text content found in
-message".
+message". A streaming reply that sends `metadata.streamId` keeps running
+after the HTTP client disconnects, so the caller can resume with
+`metadata.streamOffset`. `task/cancel` stops that one stream. The `id`
+param is the same `streamId`. The call is a normal JSON-RPC POST, with
+the same bearer token as `permission/respond`. An unknown id, or an id
+that has already finished, returns `-32602`, "No running task". A second
+cancel returns that same error. Other streams keep running, and closing
+the HTTP client still does not cancel the producer. The session keeps
+the user turn and any partial assistant text. That exchange is not
+written to memory.
 
 ```bash
 curl --silent --show-error --config - http://127.0.0.1:8080/ <<EOF
