@@ -24,7 +24,15 @@ from ..tools.glob import glob_tool
 from ..tools.files import edit_file, write_file
 from ..tools.web_fetch import web_fetch
 from ..tools.git import git_status, git_commit, git_push, git_log, git_diff, git_add
-from ..tools.context_size import context_size, render_report, set_system_prompt, usage_metadata
+from ..context.compact import compact_session, load_context, save_context, with_memory_prefix
+from ..tools.context_size import (
+    context_size,
+    message_text,
+    render_report,
+    set_system_prompt,
+    trim_tool_hook,
+    usage_metadata,
+)
 
 def _chunk_text(msg: Any) -> str:
     """Text from one streamed model chunk. Tool messages contribute nothing."""
@@ -41,6 +49,30 @@ def _chunk_text(msg: Any) -> str:
                     parts.append(text)
         return "".join(parts)
     return ""
+
+
+def _reply_and_usage(messages: Optional[list]) -> tuple:
+    """Final assistant text and provider usage from a graph result.
+
+    Tool messages in the graph result are ignored. The stored session keeps
+    this text only.
+    """
+    if not messages:
+        return "", None
+    chosen = None
+    for message in reversed(list(messages)):
+        if getattr(message, "type", None) == "ai" or type(message).__name__ in (
+            "AIMessage",
+            "AIMessageChunk",
+        ):
+            chosen = message
+            break
+    if chosen is None:
+        chosen = messages[-1]
+    content = getattr(chosen, "content", "")
+    if not isinstance(content, str):
+        content = message_text(chosen)
+    return content, usage_metadata(chosen)
 
 
 # Map of built-in tool names to their implementations
@@ -235,6 +267,9 @@ class RuntimeAgent:
                 model=self.llm,
                 tools=guarded,
                 prompt=prompt,
+                # Trim oversized tool results for this model call only.
+                # The stored session list is not replaced.
+                pre_model_hook=trim_tool_hook,
             )
         except Exception as e:
             # Log error but don't crash - fall back to echo mode.
@@ -277,17 +312,21 @@ class RuntimeAgent:
     ) -> list:
         """Mutable model context for this turn.
 
-        No session id uses the legacy shared list. An unknown id starts
-        empty. A transcript is applied only then, so resume can seed a
-        process that cannot read ~/.cast/sessions without duplicating a
-        context this process already has.
+        No session id uses the legacy shared list. An unknown id loads the
+        persisted context file when there is one. Client history is applied
+        only when that file is missing or unreadable, so a summary is not
+        undone by the full visible transcript.
         """
         session_id = self._normalize_session_id(session_id)
         if session_id is None:
             return self.chat_history
         existing = self.session_histories.get(session_id)
         if existing is None:
-            existing = self._messages_from_transcript(transcript)
+            loaded = load_context(self.agent_path, session_id)
+            if loaded is not None:
+                existing = loaded
+            else:
+                existing = self._messages_from_transcript(transcript)
             self.session_histories[session_id] = existing
         return existing
 
@@ -298,19 +337,47 @@ class RuntimeAgent:
         else:
             self.session_histories[session_id] = messages
 
-    def _append_user_turn(
+    async def _prepare_turn(
         self,
         message: str,
         session_id: Optional[str],
         history: Optional[List[Dict[str, Any]]],
-    ) -> list:
-        memory_context = self.memory.format_memories(message)
-        messages = self._history_for(session_id, history)
-        if memory_context:
-            messages.append(HumanMessage(content=f"{memory_context}\n\nUser: {message}"))
+    ) -> tuple:
+        """Store the user text, compact when over the budget, and build model input.
+
+        The stored list keeps the user text by itself. The memory prefix is
+        attached to a copy for this call only, so it is not repeated on later turns.
+        Echo mode passes no model and drops oldest messages instead of summarizing.
+        """
+        messages = list(self._history_for(session_id, history))
+        messages.append(HumanMessage(content=message))
+        llm = self.llm if self.graph is not None else None
+        prepared = await compact_session(
+            messages,
+            system_prompt=self._rendered_system_prompt(),
+            llm=llm,
+        )
+        self._store_history(session_id, prepared)
+        save_context(self.agent_path, self._normalize_session_id(session_id), prepared)
+        prefix = ""
+        if self.memory is not None:
+            prefix = self.memory.format_memories(message) or ""
+        return with_memory_prefix(prepared, prefix), prepared
+
+    def _finish_turn(
+        self,
+        session_id: Optional[str],
+        stored: list,
+        reply: str,
+        usage: Optional[dict],
+    ) -> None:
+        """Append the assistant text to the prepared list. Tool transcripts stay out."""
+        if usage is not None:
+            stored.append(AIMessage(content=reply, usage_metadata=usage))
         else:
-            messages.append(HumanMessage(content=message))
-        return messages
+            stored.append(AIMessage(content=reply))
+        self._store_history(session_id, stored)
+        save_context(self.agent_path, self._normalize_session_id(session_id), stored)
 
     async def process_message(
         self,
@@ -323,31 +390,25 @@ class RuntimeAgent:
         # Save an explicit remember request before the model can refuse.
         self.memory.remember_explicit(message)
         self._remember_system_prompt()
+        _model_messages, stored = await self._prepare_turn(message, session_id, history)
 
         # If no LLM available, use echo mode
         if self.graph is None:
-            return self._echo_response(message)
-        
-        # Enrich message with relevant memories and append to this session.
-        messages = self._append_user_turn(message, session_id, history)
-        
-        # Process through LLM
+            reply = self._echo_response(message)
+            self._finish_turn(session_id, stored, reply, None)
+            return reply
+
         try:
-            response = await self.graph.ainvoke({"messages": messages})
-            
-            # Update chat history with full conversation
-            messages = response["messages"]
-            self._store_history(session_id, messages)
-            
-            # Extract the last AI message content
-            last_message = messages[-1]
-            agent_response = last_message.content
-            
+            response = await self.graph.ainvoke({"messages": _model_messages})
+            reply_messages = response.get("messages") if isinstance(response, dict) else None
+            agent_response, usage = _reply_and_usage(reply_messages)
+            self._finish_turn(session_id, stored, agent_response, usage)
+
             # Record this exchange for future memory
             asyncio.create_task(
-                self.memory.record(message, agent_response, f"exchange_{len(messages)//2}")
+                self.memory.record(message, agent_response, f"exchange_{len(stored)//2}")
             )
-            
+
             return agent_response
         except Exception as e:
             # Log the error but return a friendly message
@@ -383,20 +444,23 @@ class RuntimeAgent:
         # Save an explicit remember request before the model can refuse.
         self.memory.remember_explicit(message)
         self._remember_system_prompt()
+        model_messages, stored = await self._prepare_turn(message, session_id, history)
 
         # If no LLM available, use echo mode with streaming simulation
         if self.graph is None:
+            reply = self._echo_response(message)
             async for chunk in self._echo_response_stream(message):
                 yield chunk
+            self._finish_turn(session_id, stored, reply, None)
             return
-        
-        # Enrich message with relevant memories and append to this session.
-        messages = self._append_user_turn(message, session_id, history)
+
         events: asyncio.Queue = asyncio.Queue()
         task: Optional[asyncio.Task] = None
         try:
             self.approval_broker.attach(events)
-            task = asyncio.create_task(self._pump_graph_stream(message, messages, events))
+            task = asyncio.create_task(
+                self._pump_graph_stream(message, model_messages, stored, session_id, events)
+            )
             while True:
                 kind, payload = await events.get()
                 if kind == "permission":
@@ -417,17 +481,25 @@ class RuntimeAgent:
                 except asyncio.CancelledError:
                     pass
 
-    async def _pump_graph_stream(self, message: str, messages: list, events: asyncio.Queue) -> None:
+    async def _pump_graph_stream(
+        self,
+        message: str,
+        model_messages: list,
+        stored: list,
+        session_id: Optional[str],
+        events: asyncio.Queue,
+    ) -> None:
         """Run the graph and push text or errors onto `events`.
 
         Tool calls that need approval push onto this same queue from the
         broker, so the HTTP handler can emit them while the tool waits.
+        The stored list is the prepared session, not the graph transcript.
         """
         full_content = ""
         usage = None
         try:
             async for msg, _metadata in self.graph.astream(
-                {"messages": messages},
+                {"messages": model_messages},
                 stream_mode="messages",
             ):
                 text = _chunk_text(msg)
@@ -439,13 +511,9 @@ class RuntimeAgent:
                 chunk_usage = usage_metadata(msg)
                 if chunk_usage is not None:
                     usage = chunk_usage
-            # The list is the live session history. Appending keeps the reply.
-            if usage is not None:
-                messages.append(AIMessage(content=full_content, usage_metadata=usage))
-            else:
-                messages.append(AIMessage(content=full_content))
+            self._finish_turn(session_id, stored, full_content, usage)
             asyncio.create_task(
-                self.memory.record(message, full_content, f"stream_exchange_{len(messages)//2}")
+                self.memory.record(message, full_content, f"stream_exchange_{len(stored)//2}")
             )
             await events.put(("done", None))
         except asyncio.CancelledError:
