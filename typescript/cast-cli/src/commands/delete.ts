@@ -5,6 +5,36 @@ import * as os from 'os'
 import * as readline from 'readline'
 import {db} from '../lib/sqlite'
 import {keychain} from '../lib/keychain'
+import {AGENT_NAME_PATTERN} from '../lib/agent-import'
+
+/**
+ * Validate `agentName` and resolve its directory strictly as a direct child of
+ * `~/.cast/agents` (or `agentsDir`). Rejects traversal segments, path
+ * separators, empty names, and any name outside `AGENT_NAME_PATTERN`.
+ */
+export function resolveSafeAgentDeletePath(
+  agentName: string,
+  agentsDir: string = path.join(os.homedir(), '.cast', 'agents'),
+): string {
+  if (!AGENT_NAME_PATTERN.test(agentName)) {
+    throw new Error(
+      `Invalid agent name '${agentName}'. Names must start with a letter or number and contain only letters, numbers, and hyphens.`,
+    )
+  }
+  const root = path.resolve(agentsDir)
+  const candidate = path.resolve(root, agentName)
+  const relative = path.relative(root, candidate)
+  if (
+    !relative ||
+    relative.startsWith('..') ||
+    path.isAbsolute(relative) ||
+    path.dirname(candidate) !== root ||
+    path.basename(candidate) !== agentName
+  ) {
+    throw new Error(`Invalid agent name '${agentName}': resolved path escapes ${root}.`)
+  }
+  return candidate
+}
 
 export default class Delete extends Command {
   static description = 'Delete agent'
@@ -34,7 +64,13 @@ export default class Delete extends Command {
   async run(): Promise<void> {
     const {args, flags} = await this.parse(Delete)
     const agentName = args.agent
-    const agentPath = path.join(os.homedir(), '.cast', 'agents', agentName)
+    let agentPath: string
+    try {
+      agentPath = resolveSafeAgentDeletePath(agentName)
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error)
+      this.error(message)
+    }
 
     // Check if agent is deployed
     const deployment = db.getDeployment(agentName)
@@ -98,9 +134,19 @@ export default class Delete extends Command {
 
     this.log(`Deleting ${agentName}...`)
 
-    // Delete agent directory
+    // Delete agent directory (unlink symlinks without following targets)
     try {
-      fs.rmSync(agentPath, {recursive: true, force: true})
+      let isSymlink = false
+      try {
+        isSymlink = fs.lstatSync(agentPath).isSymbolicLink()
+      } catch {
+        isSymlink = false
+      }
+      if (isSymlink) {
+        fs.unlinkSync(agentPath)
+      } else {
+        fs.rmSync(agentPath, {recursive: true, force: true})
+      }
       this.log(`Removed agent directory: ${agentPath}`)
     } catch (error: any) {
       this.error(`Failed to remove agent directory: ${error.message}`)

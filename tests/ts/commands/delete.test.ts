@@ -530,6 +530,124 @@ describe('delete command', () => {
       expect(warnings.filter(line => /Removed token|Failed to delete token/.test(line))).to.deep.equal([])
       expect(errorSpy.called).to.equal(false)
     })
+
+    it('rejects path traversal and invalid agent names before touching disk or db', async () => {
+      const {resolveSafeAgentDeletePath} = require('../../../typescript/cast-cli/src/commands/delete')
+      const badNames = [
+        '..',
+        '.',
+        '../outside',
+        '../../tmp/victim',
+        'foo/bar',
+        'foo\\bar',
+        '/tmp/evil',
+        '-leading-hyphen',
+        '',
+        'agent with spaces',
+      ]
+
+      let rmCalled = false
+      let existsCalled = false
+      mockFsModule({
+        rmSync: () => { rmCalled = true },
+        existsSync: () => { existsCalled = true; return false },
+      })
+      const MockedDelete = await loadTestCommand('delete')
+
+      const deploymentSpy = sandbox.spy(dbModule.db, 'getDeployment')
+      const deleteAgentSpy = sandbox.spy(dbModule.db, 'deleteAgent')
+
+      for (const bad of badNames) {
+        expect(() => resolveSafeAgentDeletePath(bad)).to.throw(/Invalid agent name/)
+
+        const instance = new MockedDelete(['delete', bad, '--force'], {} as any)
+        ;(instance as any).config = {
+          runHook: async () => ({successes: [], failures: []}),
+          name: 'delete',
+          bin: 'cast',
+        }
+        ;(instance as any).parse = async () => ({
+          args: {agent: bad},
+          flags: {force: true},
+          argv: ['delete', bad, '--force'],
+          raw: [],
+          metadata: {},
+          nonExistentFlags: [],
+        })
+        sandbox.stub(instance, 'error').callsFake((msg: unknown) => {
+          throw new Error(String(msg))
+        })
+
+        try {
+          await instance.run()
+          expect.fail(`Should have rejected invalid agent name: ${bad}`)
+        } catch (err: any) {
+          expect(err.message).to.include('Invalid agent name')
+        }
+      }
+
+      expect(deploymentSpy.called).to.equal(false)
+      expect(deleteAgentSpy.called).to.equal(false)
+      expect(existsCalled).to.equal(false)
+      expect(rmCalled).to.equal(false)
+    })
+
+    it('refuses to delete a real sibling directory outside ~/.cast/agents', async () => {
+      const siblingName = `delete-traversal-victim-${Date.now()}`
+      const siblingDir = path.join(os.homedir(), '.cast', siblingName)
+      const markerFile = path.join(siblingDir, 'keep.txt')
+      fs.mkdirSync(siblingDir, {recursive: true})
+      fs.writeFileSync(markerFile, 'do-not-delete')
+
+      const traversalName = `../${siblingName}`
+      const instance = createRunInstance(['delete', traversalName, '--force'])
+      sandbox.stub(instance, 'error').callsFake((msg: unknown) => {
+        throw new Error(String(msg))
+      })
+
+      try {
+        try {
+          await instance.run()
+          expect.fail('Should have rejected traversal agent name')
+        } catch (err: any) {
+          expect(err.message).to.include('Invalid agent name')
+        }
+        expect(fs.existsSync(siblingDir)).to.equal(true)
+        expect(fs.readFileSync(markerFile, 'utf8')).to.equal('do-not-delete')
+      } finally {
+        fs.rmSync(siblingDir, {recursive: true, force: true})
+      }
+    })
+
+    it('unlinks a symlinked agent entry without deleting the symlink target', async () => {
+      const targetDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cast-delete-symlink-target-'))
+      const targetMarker = path.join(targetDir, 'keep.txt')
+      fs.writeFileSync(targetMarker, 'keep')
+
+      const agentName = `symlink-delete-agent-${Date.now()}`
+      const agentsRoot = path.join(os.homedir(), '.cast', 'agents')
+      fs.mkdirSync(agentsRoot, {recursive: true})
+      const linkPath = path.join(agentsRoot, agentName)
+      fs.symlinkSync(targetDir, linkPath)
+
+      const instance = createRunInstance(['delete', agentName, '--force'])
+      sandbox.stub(dbModule.db, 'getDeployment').returns(null)
+      sandbox.stub(dbModule.db, 'getAgent').returns(null)
+      sandbox.stub(dbModule.db, 'deleteAgent').callsFake(() => {})
+      sandbox.stub(keychainModule.keychain, 'getToken').resolves(null)
+      sandbox.stub(keychainModule.keychain, 'removeAgentToken').resolves({result: 'absent'})
+      sandbox.stub(instance, 'log').callsFake(() => {})
+
+      try {
+        await instance.run()
+        expect(fs.existsSync(linkPath)).to.equal(false)
+        expect(fs.existsSync(targetDir)).to.equal(true)
+        expect(fs.readFileSync(targetMarker, 'utf8')).to.equal('keep')
+      } finally {
+        fs.rmSync(linkPath, {recursive: true, force: true})
+        fs.rmSync(targetDir, {recursive: true, force: true})
+      }
+    })
   })
 
   describe('items to delete list', () => {
