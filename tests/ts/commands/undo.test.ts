@@ -127,12 +127,12 @@ describe('cast undo / cast redo commands', () => {
       const stale = path.join(os.homedir(), '.cast', 'python')
       const undoLib = loadUndoLib()
       let command = ''
-      let script = ''
-      let options: childProcess.ExecFileSyncOptions | undefined
+      let seenArgs: string[] = []
+      let options: childProcess.ExecFileSyncOptionsWithStringEncoding | undefined
       undoLib._setExecPythonForTests((file: string, args: string[], opts: childProcess.ExecFileSyncOptionsWithStringEncoding) => {
         command = file
+        seenArgs = args
         options = opts
-        script = fs.readFileSync(args[0], 'utf8')
         return 'false'
       })
       try {
@@ -143,10 +143,15 @@ describe('cast undo / cast redo commands', () => {
           {steps: 1},
         )
         expect(errors.join('\n')).to.include('Nothing to undo')
-        expect(script).to.include('from cast.undo import *')
-        expect(script).to.include(JSON.stringify(checkout))
-        expect(script).to.not.include(JSON.stringify(stale))
-        expect(options?.stdio).to.deep.equal(['ignore', 'pipe', 'pipe'])
+        expect(seenArgs[0]).to.equal('-c')
+        expect(seenArgs[1]).to.include('from cast.undo import')
+        expect(seenArgs[2]).to.equal(checkout)
+        expect(seenArgs[2]).to.not.equal(stale)
+        expect(JSON.parse(String(options?.input ?? ''))).to.deep.equal({
+          action: 'can_undo',
+          agent_name: agentName,
+        })
+        expect(options?.stdio).to.deep.equal(['pipe', 'pipe', 'pipe'])
         const pythonPath = String(options?.env?.PYTHONPATH || '').split(path.delimiter)[0]
         expect(pythonPath).to.equal(checkout)
         const venvPython3 = path.join(checkout, '.venv', 'bin', 'python3')
