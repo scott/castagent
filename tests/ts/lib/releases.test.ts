@@ -132,11 +132,17 @@ describe('releases lib (TS wrapper)', () => {
       }
       let seenCommand = ''
       let seenPath = ''
-      let seenScript = ''
-      releases._setExecPythonForTests((command: string, args: string[], options: {env?: NodeJS.ProcessEnv}) => {
+      let seenArgs: string[] = []
+      let seenInput = ''
+      releases._setExecPythonForTests((
+        command: string,
+        args: string[],
+        options: {env?: NodeJS.ProcessEnv; input?: unknown},
+      ) => {
         seenCommand = command
         seenPath = String(options.env?.PYTHONPATH ?? '')
-        seenScript = fs.readFileSync(args[0], 'utf8')
+        seenArgs = args
+        seenInput = String(options.input ?? '')
         return '[]'
       })
       try {
@@ -145,7 +151,12 @@ describe('releases lib (TS wrapper)', () => {
         expect(seenCommand).to.equal(venvPython)
         const pythonDir = path.join(repo, 'python')
         expect(seenPath.split(path.delimiter)).to.include(pythonDir)
-        expect(seenScript).to.include(JSON.stringify(pythonDir))
+        expect(seenArgs[0]).to.equal('-c')
+        expect(seenArgs[2]).to.equal(pythonDir)
+        expect(JSON.parse(seenInput)).to.deep.equal({
+          action: 'list',
+          agent_name: 'release-venv-probe',
+        })
       } finally {
         if (created && fs.existsSync(venvPython)) fs.unlinkSync(venvPython)
         for (const dir of [venvBin, venvRoot]) {

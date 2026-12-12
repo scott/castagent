@@ -1,5 +1,4 @@
-import {execFile, execFileSync} from 'child_process'
-import * as fs from 'fs'
+import {execFileSync, spawn, type ExecFileSyncOptionsWithStringEncoding} from 'child_process'
 import * as os from 'os'
 import * as path from 'path'
 import {resolveCastPythonPath} from './cast-python.js'
@@ -56,61 +55,155 @@ export interface Session {
   topic_message_count?: number | null
 }
 
-/**
- * Run a Python script and return trimmed stdout. Session storage imports
- * `cast.sessions` from this checkout, not the stale tree at ~/.cast/python.
- */
-function runPython(script: string): string {
-  const pythonCmd = process.platform === 'win32' ? 'python' : 'python3'
-  const tmp = path.join(
-    os.tmpdir(),
-    `cast_session_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.py`,
-  )
-  try {
-    fs.writeFileSync(tmp, script)
-    // Pipe stderr. execFileSync otherwise writes the child's stderr to the
-    // terminal before throwing, so a failed append paints a traceback over
-    // the chat even though appendMessage treats that failure as non-fatal.
-    return execFileSync(pythonCmd, [tmp], {
-      cwd: os.homedir(),
-      encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }).trim()
-  } finally {
-    try {
-      fs.unlinkSync(tmp)
-    } catch {
-      // ignore
-    }
-  }
+type PythonExecSync = (
+  command: string,
+  args: string[],
+  options: ExecFileSyncOptionsWithStringEncoding,
+) => string
+
+type PythonExecAsync = (
+  command: string,
+  args: string[],
+  input: string,
+  env: NodeJS.ProcessEnv,
+) => Promise<string>
+
+function defaultExecSync(
+  command: string,
+  args: string[],
+  options: ExecFileSyncOptionsWithStringEncoding,
+): string {
+  return execFileSync(command, args, options)
 }
 
-function pythonPath(): string {
-  return resolveCastPythonPath()
-}
-
-function toJson(value: any): string {
-  return JSON.stringify(value).replace(/'/g, "\\'")
-}
-
-function runPythonAsync(script: string): Promise<string> {
-  const pythonCmd = process.platform === 'win32' ? 'python' : 'python3'
-  const tmp = path.join(
-    os.tmpdir(),
-    `cast_session_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.py`,
-  )
-  fs.writeFileSync(tmp, script)
+function defaultExecAsync(
+  command: string,
+  args: string[],
+  input: string,
+  env: NodeJS.ProcessEnv,
+): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(pythonCmd, [tmp], {cwd: os.homedir(), encoding: 'utf-8'}, (err, stdout) => {
-      try {
-        fs.unlinkSync(tmp)
-      } catch {
-        // ignore
-      }
-      if (err) reject(err)
-      else resolve(String(stdout ?? '').trim())
+    const child = spawn(command, args, {
+      cwd: os.homedir(),
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
     })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdout.on('data', (chunk: string) => { stdout += chunk })
+    child.stderr.on('data', (chunk: string) => { stderr += chunk })
+    child.stdin.on('error', () => {
+      // Child may exit before consuming stdin; close handler reports the error.
+    })
+    child.on('error', (err) => reject(err))
+    child.on('close', (code) => {
+      if (code === 0) resolve(stdout.trim())
+      else reject(new Error(stderr.trim() || `Python exited with code ${String(code)}`))
+    })
+    child.stdin.end(input)
   })
+}
+
+let execPythonSync: PythonExecSync = defaultExecSync
+let execPythonAsync: PythonExecAsync = defaultExecAsync
+
+/**
+ * Test hooks for verifying static Python invocation and stdin payloads.
+ */
+export function _setExecPythonForTests(impl: PythonExecSync | null): void {
+  execPythonSync = impl ?? defaultExecSync
+}
+
+export function _setExecPythonAsyncForTests(impl: PythonExecAsync | null): void {
+  execPythonAsync = impl ?? defaultExecAsync
+}
+
+/**
+ * Dynamic session values and chat text arrive as JSON over stdin and are
+ * never interpolated into Python source code or written to temp files.
+ */
+const SESSIONS_SCRIPT = `
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from cast.sessions import SessionStore
+
+payload = json.loads(sys.stdin.read())
+action = payload['action']
+store = SessionStore()
+
+if action == 'refresh_topic':
+    store.refresh_topic(payload['session_id'])
+elif action == 'get':
+    sess = store.get(payload['identifier'])
+    print('null' if sess is None else json.dumps(sess.to_json()))
+elif action == 'create':
+    sess = store.create(
+        agent_name=payload['agent_name'],
+        mode=payload['mode'],
+        ui_mode=payload['ui_mode'],
+        name=payload.get('name'),
+        agent_version_at_start=payload.get('agent_version_at_start'),
+    )
+    print(json.dumps(sess.to_json()))
+elif action == 'append_message':
+    store.append_message(
+        session_id=payload['session_id'],
+        role=payload['role'],
+        text=payload['text'],
+        ui_action=payload.get('ui_action'),
+    )
+elif action == 'end':
+    store.end(payload['session_id'])
+elif action == 'rename':
+    sess = store.rename(payload['identifier'], payload['name'])
+    print(json.dumps(sess.to_json()))
+elif action == 'fork':
+    sess = store.fork(payload['identifier'], name=payload.get('name'))
+    print(json.dumps(sess.to_json()))
+elif action == 'delete':
+    store.delete(payload['identifier'])
+else:
+    raise SystemExit('unknown sessions action')
+`.trim()
+
+function pythonEnv(pyPath: string): NodeJS.ProcessEnv {
+  const env = {...process.env}
+  env.PYTHONPATH = env.PYTHONPATH
+    ? `${pyPath}${path.delimiter}${env.PYTHONPATH}`
+    : pyPath
+  return env
+}
+
+/**
+ * Run the static sessions dispatcher synchronously and return trimmed stdout.
+ * Session storage imports `cast.sessions` from this checkout, not ~/.cast/python.
+ */
+function runSessionAction(payload: Record<string, unknown>): string {
+  const pythonCmd = process.platform === 'win32' ? 'python' : 'python3'
+  const pyPath = resolveCastPythonPath()
+  // Pipe stderr. execFileSync otherwise writes the child's stderr to the
+  // terminal before throwing, so a failed append paints a traceback over
+  // the chat even though appendMessage treats that failure as non-fatal.
+  return execPythonSync(pythonCmd, ['-c', SESSIONS_SCRIPT, pyPath], {
+    cwd: os.homedir(),
+    encoding: 'utf-8',
+    input: JSON.stringify(payload),
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: pythonEnv(pyPath),
+  }).trim()
+}
+
+function runSessionActionAsync(payload: Record<string, unknown>): Promise<string> {
+  const pythonCmd = process.platform === 'win32' ? 'python' : 'python3'
+  const pyPath = resolveCastPythonPath()
+  return execPythonAsync(
+    pythonCmd,
+    ['-c', SESSIONS_SCRIPT, pyPath],
+    JSON.stringify(payload),
+    pythonEnv(pyPath),
+  )
 }
 
 /**
@@ -130,15 +223,11 @@ export async function listSessions(agentName?: string, limit: number = 50, inclu
  * A missing key or a failed call leaves the row unchanged.
  */
 export async function refreshSessionTopic(sessionId: string): Promise<SessionMeta | null> {
-  const safeId = sessionId.replace(/'/g, "\\'")
   try {
-    await runPythonAsync(`
-import sys
-sys.path.insert(0, '${pythonPath()}')
-from cast.sessions import SessionStore
-store = SessionStore()
-store.refresh_topic('${safeId}')
-`)
+    await runSessionActionAsync({
+      action: 'refresh_topic',
+      session_id: sessionId,
+    })
   } catch {
     return null
   }
@@ -159,18 +248,10 @@ store.refresh_topic('${safeId}')
  */
 export async function getSession(identifier: string): Promise<Session | null> {
   try {
-    const out = runPython(`
-import sys
-sys.path.insert(0, '${pythonPath()}')
-from cast.sessions import SessionStore
-store = SessionStore()
-sess = store.get('${identifier.replace(/'/g, "\\'")}')
-import json
-if sess is None:
-    print('null')
-else:
-    print(json.dumps(sess.to_json()))
-`)
+    const out = runSessionAction({
+      action: 'get',
+      identifier,
+    })
     return out === 'null' ? null : JSON.parse(out)
   } catch {
     return null
@@ -188,22 +269,15 @@ export async function createSession(opts: {
   name?: string | null
   agentVersionAtStart?: string | null
 }): Promise<Session> {
-  const script = `
-import sys
-sys.path.insert(0, '${pythonPath()}')
-from cast.sessions import SessionStore
-store = SessionStore()
-sess = store.create(
-    agent_name='${opts.agentName.replace(/'/g, "\\'")}',
-    mode='${opts.mode ?? 'build'}',
-    ui_mode='${opts.uiMode ?? 'dev'}',
-    name=${opts.name ? `'${opts.name.replace(/'/g, "\\'")}'` : 'None'},
-    agent_version_at_start=${opts.agentVersionAtStart ? `'${opts.agentVersionAtStart}'` : 'None'},
-)
-import json
-print(json.dumps(sess.to_json()))
-`
-  return JSON.parse(runPython(script))
+  const out = runSessionAction({
+    action: 'create',
+    agent_name: opts.agentName,
+    mode: opts.mode ?? 'build',
+    ui_mode: opts.uiMode ?? 'dev',
+    name: opts.name || null,
+    agent_version_at_start: opts.agentVersionAtStart || null,
+  })
+  return JSON.parse(out)
 }
 
 /**
@@ -217,18 +291,13 @@ export async function appendMessage(
   uiAction?: Record<string, unknown> | null,
 ): Promise<void> {
   try {
-    runPython(`
-import sys
-sys.path.insert(0, '${pythonPath()}')
-from cast.sessions import SessionStore
-store = SessionStore()
-store.append_message(
-    session_id='${sessionId}',
-    role='${role}',
-    text=${toJson(text)},
-    ui_action=${uiAction ? toJson(uiAction) : 'None'},
-)
-`)
+    runSessionAction({
+      action: 'append_message',
+      session_id: sessionId,
+      role,
+      text,
+      ui_action: uiAction ?? null,
+    })
   } catch {
     // Best-effort: a failed session append must not break the chat.
   }
@@ -240,13 +309,10 @@ store.append_message(
  */
 export async function endSession(sessionId: string): Promise<void> {
   try {
-    runPython(`
-import sys
-sys.path.insert(0, '${pythonPath()}')
-from cast.sessions import SessionStore
-store = SessionStore()
-store.end('${sessionId}')
-`)
+    runSessionAction({
+      action: 'end',
+      session_id: sessionId,
+    })
   } catch {
     // ignore
   }
@@ -256,15 +322,11 @@ store.end('${sessionId}')
  * Rename a session by id.
  */
 export async function renameSession(identifier: string, name: string): Promise<Session> {
-  const out = runPython(`
-import sys
-sys.path.insert(0, '${pythonPath()}')
-from cast.sessions import SessionStore
-store = SessionStore()
-sess = store.rename('${identifier.replace(/'/g, "\\'")}', '${name.replace(/'/g, "\\'")}')
-import json
-print(json.dumps(sess.to_json()))
-`)
+  const out = runSessionAction({
+    action: 'rename',
+    identifier,
+    name,
+  })
   return JSON.parse(out)
 }
 
@@ -272,15 +334,11 @@ print(json.dumps(sess.to_json()))
  * Fork a session.
  */
 export async function forkSession(identifier: string, name?: string | null): Promise<Session> {
-  const out = runPython(`
-import sys
-sys.path.insert(0, '${pythonPath()}')
-from cast.sessions import SessionStore
-store = SessionStore()
-sess = store.fork('${identifier.replace(/'/g, "\\'")}', name=${name ? `'${name.replace(/'/g, "\\'")}'` : 'None'})
-import json
-print(json.dumps(sess.to_json()))
-`)
+  const out = runSessionAction({
+    action: 'fork',
+    identifier,
+    name: name || null,
+  })
   return JSON.parse(out)
 }
 
@@ -289,13 +347,10 @@ print(json.dumps(sess.to_json()))
  */
 export async function deleteSession(identifier: string): Promise<void> {
   try {
-    runPython(`
-import sys
-sys.path.insert(0, '${pythonPath()}')
-from cast.sessions import SessionStore
-store = SessionStore()
-store.delete('${identifier.replace(/'/g, "\\'")}')
-`)
+    runSessionAction({
+      action: 'delete',
+      identifier,
+    })
   } catch {
     // ignore
   }

@@ -758,9 +758,9 @@ describe('Deploy Command - local provider', () => {
       const agentName = `deploy-test-local-${version}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
       const previousSha = process.env.CAST_DEPLOYMENT_SHA
       if (version !== 'latest') {
-        _setExecPythonForTests((_command, args) => {
-          const script = fs.readFileSync(String(args[0]), 'utf8')
-          if (script.includes('get_release')) {
+        _setExecPythonForTests((_command, _args, options) => {
+          const payload = JSON.parse(String(options.input ?? '{}')) as {action?: string}
+          if (payload.action === 'get') {
             return JSON.stringify({
               version: '1.0',
               change_number: 1,
@@ -770,8 +770,8 @@ describe('Deploy Command - local provider', () => {
               tarball_path: '/tmp/1.0.tar.gz',
             })
           }
-          if (script.includes('extract_release')) return ''
-          throw new Error(`unexpected release script: ${script.slice(0, 120)}`)
+          if (payload.action === 'extract') return ''
+          throw new Error(`unexpected release action: ${JSON.stringify(payload)}`)
         })
       }
 
@@ -816,10 +816,10 @@ describe('Deploy Command - recorded release version', () => {
   }
 
   function stubReleasePython(current: string): void {
-    _setExecPythonForTests((_command, args) => {
-      const script = fs.readFileSync(String(args[0]), 'utf8')
-      if (script.includes('get_current_release')) return current
-      if (script.includes('get_release')) {
+    _setExecPythonForTests((_command, _args, options) => {
+      const payload = JSON.parse(String(options.input ?? '{}')) as {action?: string}
+      if (payload.action === 'current') return current
+      if (payload.action === 'get') {
         return JSON.stringify({
           version: '1.2',
           change_number: 2,
@@ -829,8 +829,8 @@ describe('Deploy Command - recorded release version', () => {
           tarball_path: '/tmp/1.2.tar.gz',
         })
       }
-      if (script.includes('extract_release')) return ''
-      throw new Error(`unexpected release script: ${script.slice(0, 160)}`)
+      if (payload.action === 'extract') return ''
+      throw new Error(`unexpected release action: ${JSON.stringify(payload)}`)
     })
   }
 
@@ -1104,14 +1104,14 @@ describe('Deploy Command - recorded release version', () => {
     const agentName = `deploy-warn-unreadable-${Date.now()}`
     const lookupError = "ModuleNotFoundError: No module named 'yaml'"
     await withAgent(agentName, async () => {
-      _setExecPythonForTests((_command, args) => {
-        const script = fs.readFileSync(String(args[0]), 'utf8')
-        if (script.includes('get_current_release')) {
+      _setExecPythonForTests((_command, _args, options) => {
+        const payload = JSON.parse(String(options.input ?? '{}')) as {action?: string}
+        if (payload.action === 'current') {
           const error = new Error('python failed') as Error & {stderr?: string}
           error.stderr = lookupError
           throw error
         }
-        throw new Error(`unexpected release script: ${script.slice(0, 160)}`)
+        throw new Error(`unexpected release action: ${JSON.stringify(payload)}`)
       })
       const {recorded, logs, debugs} = await deployRecorded(agentName, 'name: bare\ndescription: no release field\n', 'latest')
       expect(recorded).to.equal('1.0')

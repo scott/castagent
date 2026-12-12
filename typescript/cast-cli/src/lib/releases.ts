@@ -1,9 +1,7 @@
 import {execFileSync} from 'child_process'
 import type {ExecFileSyncOptionsWithStringEncoding} from 'child_process'
-import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
-import * as crypto from 'crypto'
 import {db} from './sqlite'
 import {resolveCastPythonRuntime, type CastPythonRuntime} from './cast-python'
 
@@ -58,9 +56,58 @@ function currentRuntime(): CastPythonRuntime {
   return runtimeOverride ?? resolveCastPythonRuntime()
 }
 
-function pythonPrelude(): string {
-  return `import sys\nsys.path.insert(0, ${JSON.stringify(currentRuntime().pythonPath)})\n`
-}
+/**
+ * Dynamic release parameters arrive as JSON over stdin and are never
+ * interpolated into Python source code or written to temp files.
+ */
+const RELEASES_SCRIPT = `
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+
+payload = json.loads(sys.stdin.read())
+action = payload['action']
+
+def serialize_release(r):
+    return {
+        'version': r.version,
+        'change_number': r.change_number,
+        'message': r.message,
+        'changelog': r.changelog,
+        'created_at': r.created_at,
+        'tarball_path': str(r.tarball_path),
+    }
+
+if action == 'create':
+    from cast.releases import create_release
+    result = create_release(payload['agent_name'], payload['version'], payload['message'])
+    print(json.dumps(serialize_release(result)))
+elif action == 'list':
+    from cast.releases import list_releases
+    results = list_releases(payload['agent_name'])
+    print(json.dumps([serialize_release(r) for r in results]))
+elif action == 'get':
+    from cast.releases import get_release
+    result = get_release(payload['agent_name'], payload['version'])
+    print('null' if result is None else json.dumps(serialize_release(result)))
+elif action == 'current':
+    from cast.releases import get_current_release
+    result = get_current_release(payload['agent_name'])
+    print(result if result is not None else 'null')
+elif action == 'suggest':
+    from cast.releases import suggest_version
+    result = suggest_version(payload['agent_name'])
+    print(json.dumps(result))
+elif action == 'validate_semver':
+    from cast.releases import validate_semver
+    result = validate_semver(payload['version'])
+    print('true' if result else 'false')
+elif action == 'extract':
+    from cast.releases import extract_release
+    extract_release(payload['agent_name'], payload['version'], Path(payload['target_dir']))
+else:
+    raise SystemExit('unknown releases action')
+`.trim()
 
 function pythonEnv(pythonPath: string): NodeJS.ProcessEnv {
   const env = {...process.env}
@@ -114,21 +161,16 @@ function pythonValueError(error: unknown): string | null {
   return message || null
 }
 
-function runPythonScript(script: string, _captureStderr = false): string {
+function runReleaseAction(payload: Record<string, unknown>): string {
   const runtime = currentRuntime()
-  // Write script to temp file to avoid quoting issues
-  const scriptHash = crypto.randomBytes(8).toString('hex')
-  const tempDir = os.tmpdir()
-  const tempScript = path.join(tempDir, `cast_script_${scriptHash}.py`)
-
   try {
-    fs.writeFileSync(tempScript, script)
-    const result = execPython(runtime.command, [tempScript], {
+    const result = execPython(runtime.command, ['-c', RELEASES_SCRIPT, runtime.pythonPath], {
       cwd: os.homedir(),
       encoding: 'utf-8',
+      input: JSON.stringify(payload),
       // Capture stderr so a rejected release can show the ValueError
       // sentence instead of painting the traceback on the terminal.
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['pipe', 'pipe', 'pipe'],
       env: pythonEnv(runtime.pythonPath),
     }).trim()
     return result
@@ -136,34 +178,21 @@ function runPythonScript(script: string, _captureStderr = false): string {
     const valueError = pythonValueError(error)
     if (valueError) throw new Error(valueError)
     throw new Error(pythonFailureMessage(error))
-  } finally {
-    try {
-      fs.unlinkSync(tempScript)
-    } catch {
-      // Ignore cleanup errors
-    }
   }
 }
 
 export async function createRelease(agentName: string, version: string, message: string = ''): Promise<ReleaseInfo> {
   let output: string
   try {
-    output = runPythonScript(`
-${pythonPrelude()}from cast.releases import create_release
-import json
-result = create_release('${agentName}', '${version}', '${message.replace(/'/g, "\\'")}')
-print(json.dumps({
-  'version': result.version,
-  'change_number': result.change_number,
-  'message': result.message,
-  'changelog': result.changelog,
-  'created_at': result.created_at,
-  'tarball_path': str(result.tarball_path)
-}))
-`, true)
+    output = runReleaseAction({
+      action: 'create',
+      agent_name: agentName,
+      version,
+      message,
+    })
   } catch (error) {
-    const message = pythonValueError(error)
-    if (message) throw new Error(message)
+    const valueMessage = pythonValueError(error)
+    if (valueMessage) throw new Error(valueMessage)
     throw error
   }
   const release = JSON.parse(output) as ReleaseInfo
@@ -173,19 +202,10 @@ print(json.dumps({
 
 export async function listReleases(agentName: string): Promise<ReleaseInfo[]> {
   try {
-    const output = runPythonScript(`
-${pythonPrelude()}from cast.releases import list_releases
-import json
-results = list_releases('${agentName}')
-print(json.dumps([{
-  'version': r.version,
-  'change_number': r.change_number,
-  'message': r.message,
-  'changelog': r.changelog,
-  'created_at': r.created_at,
-  'tarball_path': str(r.tarball_path)
-} for r in results]))
-`)
+    const output = runReleaseAction({
+      action: 'list',
+      agent_name: agentName,
+    })
     return JSON.parse(output || '[]')
   } catch {
     return []
@@ -194,22 +214,11 @@ print(json.dumps([{
 
 export async function getRelease(agentName: string, version: string): Promise<ReleaseInfo | null> {
   try {
-    const output = runPythonScript(`
-${pythonPrelude()}from cast.releases import get_release
-import json
-result = get_release('${agentName}', '${version}')
-if result is None:
-    print('null')
-else:
-    print(json.dumps({
-      'version': result.version,
-      'change_number': result.change_number,
-      'message': result.message,
-      'changelog': result.changelog,
-      'created_at': result.created_at,
-      'tarball_path': str(result.tarball_path)
-    }))
-`)
+    const output = runReleaseAction({
+      action: 'get',
+      agent_name: agentName,
+      version,
+    })
     return output === 'null' ? null : JSON.parse(output)
   } catch {
     return null
@@ -227,11 +236,10 @@ export type CurrentReleaseLookup =
  */
 export async function lookupCurrentRelease(agentName: string): Promise<CurrentReleaseLookup> {
   try {
-    const output = runPythonScript(`
-${pythonPrelude()}from cast.releases import get_current_release
-result = get_current_release('${agentName}')
-print(result if result is not None else 'null')
-`)
+    const output = runReleaseAction({
+      action: 'current',
+      agent_name: agentName,
+    })
     return {ok: true, version: output === 'null' ? null : output}
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message.trim() : String(error ?? '').trim()
@@ -248,12 +256,10 @@ export async function getCurrentRelease(agentName: string): Promise<string | nul
 
 export async function suggestVersion(agentName: string): Promise<{patch: string; minor: string; major: string; breaking?: boolean}> {
   try {
-    const output = runPythonScript(`
-${pythonPrelude()}from cast.releases import suggest_version
-import json
-result = suggest_version('${agentName}')
-print(json.dumps(result))
-`)
+    const output = runReleaseAction({
+      action: 'suggest',
+      agent_name: agentName,
+    })
     return JSON.parse(output)
   } catch {
     return {patch: '0.1.0', minor: '0.1.0', major: '1.0.0'}
@@ -262,11 +268,10 @@ print(json.dumps(result))
 
 export async function validateSemver(version: string): Promise<boolean> {
   try {
-    const output = runPythonScript(`
-${pythonPrelude()}from cast.releases import validate_semver
-result = validate_semver('${version}')
-print('true' if result else 'false')
-`)
+    const output = runReleaseAction({
+      action: 'validate_semver',
+      version,
+    })
     return output === 'true'
   } catch {
     return false
@@ -277,11 +282,12 @@ export async function extractRelease(agentName: string, version: string, targetD
   // Python extract_release writes the snapshot over targetDir and removes
   // project files that are not in it. .castignore paths, .cast/, and .git/ stay.
   try {
-    runPythonScript(`
-${pythonPrelude()}from cast.releases import extract_release
-from pathlib import Path
-extract_release(${JSON.stringify(agentName)}, ${JSON.stringify(version)}, Path(${JSON.stringify(targetDir)}))
-`)
+    runReleaseAction({
+      action: 'extract',
+      agent_name: agentName,
+      version,
+      target_dir: targetDir,
+    })
   } catch (error: unknown) {
     const err = error as {stderr?: Buffer | string; message?: string}
     const stderr = Buffer.isBuffer(err.stderr) ? err.stderr.toString('utf8') : String(err.stderr || '')

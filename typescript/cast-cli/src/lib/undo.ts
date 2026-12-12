@@ -1,6 +1,4 @@
 import * as childProcess from 'child_process'
-import * as crypto from 'crypto'
-import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
 import {resolveCastPythonRuntime} from './cast-python'
@@ -40,35 +38,73 @@ export interface ChangeRecord {
 }
 
 /**
- * Run a Python script with Cast's interpreter and package tree.
+ * Dynamic undo/redo parameters arrive as JSON over stdin and are never
+ * interpolated into Python source code or written to temp files.
+ */
+const UNDO_SCRIPT = `
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from cast.undo import can_undo, can_redo, undo, redo, get_undo_history, get_redo_stack
+
+payload = json.loads(sys.stdin.read())
+action = payload['action']
+
+def serialize_records(records):
+    return [
+        {
+            'id': r.id,
+            'timestamp': str(r.timestamp),
+            'source': r.source,
+            'message': r.message,
+        }
+        for r in records
+    ]
+
+if action == 'can_undo':
+    print('true' if can_undo(payload['agent_name']) else 'false')
+elif action == 'can_redo':
+    print('true' if can_redo(payload['agent_name']) else 'false')
+elif action == 'undo':
+    kwargs = {'steps': payload['steps']}
+    if payload.get('message'):
+        kwargs['message'] = payload['message']
+    result = undo(payload['agent_name'], **kwargs)
+    print(json.dumps(serialize_records(result)))
+elif action == 'redo':
+    kwargs = {'steps': payload['steps']}
+    if payload.get('message'):
+        kwargs['message'] = payload['message']
+    result = redo(payload['agent_name'], **kwargs)
+    print(json.dumps(serialize_records(result)))
+elif action == 'history':
+    result = get_undo_history(payload['agent_name'])
+    print(json.dumps(serialize_records(result)))
+elif action == 'redo_stack':
+    result = get_redo_stack(payload['agent_name'])
+    print(json.dumps(serialize_records(result)))
+else:
+    raise SystemExit('unknown undo action')
+`.trim()
+
+/**
+ * Run the static undo dispatcher with Cast's interpreter and package tree.
  *
  * stderr is captured. The default execFileSync behavior copies a
  * traceback onto the terminal before the caller can turn the failure
  * into an error, which is how /undo painted over the TUI input line.
  */
-function runPython(body: string): string {
+function runUndoAction(payload: Record<string, unknown>): string {
   const runtime = resolveCastPythonRuntime()
-  const script = `${header(runtime.pythonPath)}\n${body}`
-  const tmp = path.join(
-    os.tmpdir(),
-    `cast_undo_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.py`,
-  )
   try {
-    fs.writeFileSync(tmp, script)
-    return execPython(runtime.command, [tmp], {
+    return execPython(runtime.command, ['-c', UNDO_SCRIPT, runtime.pythonPath], {
       cwd: os.homedir(),
       encoding: 'utf-8',
-      stdio: ['ignore', 'pipe', 'pipe'],
+      input: JSON.stringify(payload),
+      stdio: ['pipe', 'pipe', 'pipe'],
       env: pythonEnv(runtime.pythonPath),
     }).trim()
   } catch (error: unknown) {
     throw new Error(pythonFailureMessage(error))
-  } finally {
-    try {
-      fs.unlinkSync(tmp)
-    } catch {
-      // ignore
-    }
   }
 }
 
@@ -78,10 +114,6 @@ function pythonEnv(pythonPath: string): NodeJS.ProcessEnv {
     ? `${pythonPath}${path.delimiter}${env.PYTHONPATH}`
     : pythonPath
   return env
-}
-
-function header(pythonPath: string): string {
-  return `import sys\nsys.path.insert(0, ${JSON.stringify(pythonPath)})\nfrom cast.undo import *\n`
 }
 
 function pythonFailureMessage(error: unknown): string {
@@ -99,10 +131,6 @@ function pythonFailureMessage(error: unknown): string {
   return message || 'Python failed'
 }
 
-function escape(s: string): string {
-  return s.replace(/'/g, "\\'")
-}
-
 function parseFlag(out: string, which: string): boolean {
   if (out === 'true') return true
   if (out === 'false') return false
@@ -118,7 +146,7 @@ function recordsFromJson(out: string): ChangeRecord[] {
  * Python failures propagate. They are not reported as an empty log.
  */
 export async function canUndo(agentName: string): Promise<boolean> {
-  const out = runPython(`print('true' if can_undo('${escape(agentName)}') else 'false')`)
+  const out = runUndoAction({action: 'can_undo', agent_name: agentName})
   return parseFlag(out, 'undo')
 }
 
@@ -127,7 +155,7 @@ export async function canUndo(agentName: string): Promise<boolean> {
  * Python failures propagate. They are not reported as an empty stack.
  */
 export async function canRedo(agentName: string): Promise<boolean> {
-  const out = runPython(`print('true' if can_redo('${escape(agentName)}') else 'false')`)
+  const out = runUndoAction({action: 'can_redo', agent_name: agentName})
   return parseFlag(out, 'redo')
 }
 
@@ -136,13 +164,13 @@ export async function canRedo(agentName: string): Promise<boolean> {
  * undone entries, newest first.
  */
 export async function undo(agentName: string, steps: number = 1, message?: string): Promise<ChangeRecord[]> {
-  const msgArg = message ? `, message='${escape(message)}'` : ''
   try {
-    const out = runPython(`
-import json
-result = undo('${escape(agentName)}', steps=${steps}${msgArg})
-print(json.dumps([{'id': r.id, 'timestamp': str(r.timestamp), 'source': r.source, 'message': r.message} for r in result]))
-`)
+    const out = runUndoAction({
+      action: 'undo',
+      agent_name: agentName,
+      steps,
+      message: message || null,
+    })
     return recordsFromJson(out)
   } catch (error: unknown) {
     const detail = error instanceof Error ? error.message : String(error)
@@ -154,13 +182,13 @@ print(json.dumps([{'id': r.id, 'timestamp': str(r.timestamp), 'source': r.source
  * Redo the last `steps` previously-undone changes.
  */
 export async function redo(agentName: string, steps: number = 1, message?: string): Promise<ChangeRecord[]> {
-  const msgArg = message ? `, message='${escape(message)}'` : ''
   try {
-    const out = runPython(`
-import json
-result = redo('${escape(agentName)}', steps=${steps}${msgArg})
-print(json.dumps([{'id': r.id, 'timestamp': str(r.timestamp), 'source': r.source, 'message': r.message} for r in result]))
-`)
+    const out = runUndoAction({
+      action: 'redo',
+      agent_name: agentName,
+      steps,
+      message: message || null,
+    })
     return recordsFromJson(out)
   } catch (error: unknown) {
     const detail = error instanceof Error ? error.message : String(error)
@@ -172,11 +200,7 @@ print(json.dumps([{'id': r.id, 'timestamp': str(r.timestamp), 'source': r.source
  * Return the agent's change log (newest first).
  */
 export async function getUndoHistory(agentName: string): Promise<ChangeRecord[]> {
-  const out = runPython(`
-import json
-result = get_undo_history('${escape(agentName)}')
-print(json.dumps([{'id': r.id, 'timestamp': str(r.timestamp), 'source': r.source, 'message': r.message} for r in result]))
-`)
+  const out = runUndoAction({action: 'history', agent_name: agentName})
   return recordsFromJson(out)
 }
 
@@ -184,10 +208,6 @@ print(json.dumps([{'id': r.id, 'timestamp': str(r.timestamp), 'source': r.source
  * Return the agent's redo stack (oldest first).
  */
 export async function getRedoStack(agentName: string): Promise<ChangeRecord[]> {
-  const out = runPython(`
-import json
-result = get_redo_stack('${escape(agentName)}')
-print(json.dumps([{'id': r.id, 'timestamp': str(r.timestamp), 'source': r.source, 'message': r.message} for r in result]))
-`)
+  const out = runUndoAction({action: 'redo_stack', agent_name: agentName})
   return recordsFromJson(out)
 }
