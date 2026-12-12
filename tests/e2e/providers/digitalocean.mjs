@@ -27,6 +27,8 @@ export const tokens = {
 function assertDropletResources(fx) {
   const text = blob(fx)
   assertIncludes(text, 'doctl compute droplet create cast-smoke')
+  assertIncludes(text, 'ssh-keygen -q -t ed25519')
+  assertIncludes(text, '169.254.169.254/32')
   const volumes = fx.requests().filter(req => req.bin === 'http' && req.method === 'POST' && req.path === '/v2/volumes')
   assert(volumes.some(req => (req.argv || []).includes('cast-smoke')), `volume name is not the agent name\n${text}`)
 }
@@ -203,6 +205,9 @@ export async function handleShim(api) {
     }
     if (remote.includes('stat -c %d')) api.finish(0, 'container=ok\n')
     if (remote.includes('docker inspect')) api.finish(0, 'cast-smoke:latest\n')
+    if (remote.includes('/etc/ssh/ssh_host_ed25519_key.pub')) {
+      api.finish(0, 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f cast-droplet-host\n')
+    }
     if (remote === 'echo ok') api.finish(0, 'ok\n')
     api.finish(0, '')
   }
