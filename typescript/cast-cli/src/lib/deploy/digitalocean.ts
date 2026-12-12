@@ -44,6 +44,7 @@ import {
   forgetDropletHostKey,
   generateEd25519HostKeyPair,
   normalizeEd25519PublicKey,
+  pinnedPublicKey,
   recordPinnedHostKey,
   SshHostKeyError,
   syncDropletAddress,
@@ -102,12 +103,58 @@ function indentBlock(text: string, spaces: number): string {
     .join('\n')
 }
 
+export const DROPLET_IMDS_IP = '169.254.169.254/32'
+export const DROPLET_IMDS_BLOCK_SCRIPT_PATH = '/usr/local/bin/cast-block-imds.sh'
+export const DROPLET_IMDS_BLOCK_SERVICE_PATH = '/etc/systemd/system/cast-block-imds.service'
+
 /**
- * Cloud-config for a new droplet. The ed25519 host key is one Cast
- * generated locally. cloud-init writes it before sshd serves the
- * public address, and Cast pins the matching public key.
- * runcmd stays a flat list of single-line strings so the strict
- * cloud-init schema accepts the document.
+ * Firewall script installed on every droplet to block DigitalOcean IMDS
+ * (169.254.169.254) from Docker containers (DOCKER-USER) and non-root host
+ * processes (OUTPUT). Prevents container code or SSRF from reading cloud-init
+ * user-data or instance metadata.
+ */
+export const DROPLET_IMDS_BLOCK_SCRIPT = [
+  '#!/bin/bash',
+  'set -euo pipefail',
+  `IMDS="${DROPLET_IMDS_IP}"`,
+  'if command -v iptables >/dev/null 2>&1; then',
+  '  iptables -C OUTPUT -d "$IMDS" -m owner ! --uid-owner 0 -j DROP 2>/dev/null || iptables -I OUTPUT 1 -d "$IMDS" -m owner ! --uid-owner 0 -j DROP',
+  '  if iptables -L DOCKER-USER -n >/dev/null 2>&1; then',
+  '    iptables -C DOCKER-USER -d "$IMDS" -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 -d "$IMDS" -j DROP',
+  '  fi',
+  'fi',
+  '',
+].join('\n')
+
+/**
+ * Boot-persistent systemd unit that reapplies the IMDS firewall rules after
+ * Docker initializes its iptables chains.
+ */
+export const DROPLET_IMDS_BLOCK_SERVICE = [
+  '[Unit]',
+  'Description=Block DigitalOcean IMDS access from Docker containers and non-root processes',
+  'After=network-online.target docker.service',
+  'Wants=network-online.target',
+  '',
+  '[Service]',
+  'Type=oneshot',
+  `ExecStart=${DROPLET_IMDS_BLOCK_SCRIPT_PATH}`,
+  'RemainAfterExit=yes',
+  '',
+  '[Install]',
+  'WantedBy=multi-user.target',
+  '',
+].join('\n')
+
+/**
+ * Cloud-config for a new droplet. The ed25519 host key embedded here is a
+ * single-use bootstrap key so the first SSH session is authenticated against
+ * MITM; immediately after first SSH succeeds, Cast generates a fresh host key
+ * directly on the droplet, scrubs cached user-data, and updates the local pin.
+ * Cloud-init also installs boot-persistent iptables rules blocking IMDS
+ * (169.254.169.254) from containers and non-root processes.
+ * runcmd stays a flat list of single-line strings so the strict cloud-init
+ * schema accepts the document.
  */
 export function buildDropletCloudInit(input: {
   privateKey: string
@@ -120,6 +167,8 @@ export function buildDropletCloudInit(input: {
   const privateIndented = indentBlock(input.privateKey, 4)
   const motdIndented = indentBlock(input.baselineMotd, 10)
   const scriptIndented = indentBlock(input.installScript, 10)
+  const imdsScriptIndented = indentBlock(DROPLET_IMDS_BLOCK_SCRIPT, 10)
+  const imdsServiceIndented = indentBlock(DROPLET_IMDS_BLOCK_SERVICE, 10)
   return [
     '#cloud-config',
     'ssh_deletekeys: true',
@@ -149,6 +198,18 @@ export function buildDropletCloudInit(input: {
     '    content: |',
     '          #!/bin/bash',
     '          : # cast placeholder',
+    `  - path: ${DROPLET_IMDS_BLOCK_SCRIPT_PATH}`,
+    '    permissions: "0755"',
+    '    owner: root',
+    '    group: root',
+    '    content: |',
+    imdsScriptIndented,
+    `  - path: ${DROPLET_IMDS_BLOCK_SERVICE_PATH}`,
+    '    permissions: "0644"',
+    '    owner: root',
+    '    group: root',
+    '    content: |',
+    imdsServiceIndented,
     '  - path: /usr/local/bin/cast-install-docker.sh',
     '    permissions: "0755"',
     '    owner: root',
@@ -157,7 +218,9 @@ export function buildDropletCloudInit(input: {
     scriptIndented,
     'runcmd:',
     '  - systemctl restart ssh || systemctl restart sshd || true',
+    `  - ${DROPLET_IMDS_BLOCK_SCRIPT_PATH}`,
     '  - /usr/local/bin/cast-install-docker.sh',
+    `  - systemctl daemon-reload && systemctl enable --now cast-block-imds.service || ${DROPLET_IMDS_BLOCK_SCRIPT_PATH}`,
     '  - mkdir -p /var/lib/cast',
     '  - touch /var/lib/cast/docker-ready',
     '',
@@ -231,6 +294,72 @@ export const DROPLET_ENV_FILE = '/var/lib/cast/cast-agent.env'
  */
 export const DROPLET_CLOSE_PUBLIC_PORT =
   'ufw --force delete allow 8080/tcp || true; ufw --force delete allow 8080/tcp || true'
+
+/**
+ * Idempotently block DigitalOcean IMDS (169.254.169.254/32) from Docker
+ * containers and non-root host processes. Run on deploy so existing droplets
+ * also receive IMDS isolation before the agent container starts.
+ */
+export const DROPLET_BLOCK_IMDS_COMMAND = [
+  'if command -v iptables >/dev/null 2>&1; then',
+  `iptables -C OUTPUT -d ${DROPLET_IMDS_IP} -m owner ! --uid-owner 0 -j DROP 2>/dev/null || iptables -I OUTPUT 1 -d ${DROPLET_IMDS_IP} -m owner ! --uid-owner 0 -j DROP;`,
+  'if iptables -L DOCKER-USER -n >/dev/null 2>&1; then',
+  `iptables -C DOCKER-USER -d ${DROPLET_IMDS_IP} -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 -d ${DROPLET_IMDS_IP} -j DROP;`,
+  'fi;',
+  'fi',
+].join(' ')
+
+/**
+ * Generate a fresh ed25519 SSH host key directly on the droplet, atomically
+ * replace the cloud-init bootstrap key, scrub cached cloud-init user-data
+ * files on disk, reload sshd, and print the new public key.
+ */
+export const DROPLET_ROTATE_HOST_KEY_COMMAND = [
+  'set -eu;',
+  'umask 077;',
+  'TMPDIR=$(mktemp -d /etc/ssh/.cast-hostkey.XXXXXX);',
+  'trap \'rm -rf "$TMPDIR"\' EXIT;',
+  'ssh-keygen -q -t ed25519 -N "" -f "$TMPDIR/ssh_host_ed25519_key" -C cast-droplet-host;',
+  'chmod 0600 "$TMPDIR/ssh_host_ed25519_key";',
+  'chmod 0644 "$TMPDIR/ssh_host_ed25519_key.pub";',
+  'mv -f "$TMPDIR/ssh_host_ed25519_key" /etc/ssh/ssh_host_ed25519_key;',
+  'mv -f "$TMPDIR/ssh_host_ed25519_key.pub" /etc/ssh/ssh_host_ed25519_key.pub;',
+  'rm -f /var/lib/cloud/instances/*/user-data* /var/lib/cloud/instance/user-data* /var/lib/cloud/instances/*/cloud-config.txt /var/lib/cloud/instance/cloud-config.txt 2>/dev/null || true;',
+  '(systemctl reload ssh || systemctl reload sshd || systemctl restart ssh || systemctl restart sshd) >/dev/null 2>&1;',
+  'cat /etc/ssh/ssh_host_ed25519_key.pub',
+].join(' ')
+
+export type DropletSshRunner = (
+  ip: string,
+  remoteCmd: string,
+  silent?: boolean,
+  timeoutMs?: number,
+) => Promise<{stdout: string; stderr: string; exitCode: number}>
+
+/**
+ * Replace the bootstrap SSH host key carried in cloud-init user-data with a
+ * fresh ed25519 key generated directly on the droplet, scrub cached user-data
+ * files, and update `~/.cast/ssh/known_hosts` to pin the rotated public key.
+ */
+export async function rotateDropletHostKey(
+  ip: string,
+  dropletId?: string,
+  runner: DropletSshRunner = execSsh,
+): Promise<string> {
+  assertPinnedHostKey(ip)
+  const previousKey = pinnedPublicKey(ip)
+  const result = await runner(ip, DROPLET_ROTATE_HOST_KEY_COMMAND, true, 30_000)
+  if (result.exitCode !== 0) {
+    const detail = (result.stderr || result.stdout || '').trim()
+    throw new Error(detail ? `Failed to rotate droplet SSH host key: ${detail}` : 'Failed to rotate droplet SSH host key')
+  }
+  const rotatedKey = normalizeEd25519PublicKey(result.stdout)
+  if (previousKey && rotatedKey === previousKey) {
+    throw new Error('Droplet SSH host key rotation did not produce a new key')
+  }
+  recordPinnedHostKey(ip, rotatedKey, dropletId)
+  return rotatedKey
+}
 
 /**
  * Install the env file from stdin. The secret values are not part of this command.
@@ -2161,6 +2290,13 @@ export default class DigitalOceanDeploy extends Command {
       this.log('Waiting for SSH to be available...')
       await this.waitForSsh(droplet.ip)
 
+      // Rotate the bootstrap SSH host key carried in cloud-init user-data so
+      // the active host key never existed in DigitalOcean metadata / user-data.
+      if (droplet.created) {
+        this.log('Rotating droplet SSH host key...')
+        await rotateDropletHostKey(droplet.ip, droplet.id)
+      }
+
       // Cloud-init's runcmd (which installs Docker) runs asynchronously and
       // SSH comes up before that completes. If we try to `docker load` over
       // SSH right after `waitForSsh`, we'll hit "docker: command not found"
@@ -2744,6 +2880,14 @@ export default class DigitalOceanDeploy extends Command {
     // Drop a public allow rule left by an older deploy. Do not add one.
     assertCommandHasNoSecrets('ufw', DROPLET_CLOSE_PUBLIC_PORT, secrets)
     await execSsh(ip, DROPLET_CLOSE_PUBLIC_PORT, true)
+
+    // Ensure IMDS (169.254.169.254) is blocked from Docker containers and
+    // non-root host processes before starting the agent container.
+    assertCommandHasNoSecrets('imds block', DROPLET_BLOCK_IMDS_COMMAND, secrets)
+    const imdsResult = await execSsh(ip, DROPLET_BLOCK_IMDS_COMMAND, true)
+    if (imdsResult.exitCode !== 0) {
+      throw new Error(`Failed to configure IMDS firewall rules on droplet: ${imdsResult.stderr || imdsResult.stdout}`.trim())
+    }
 
     // CAST_MOTD is base64 so it can live in the env file. The banner
     // tells the operator to use cast connect or the on-host TUI.

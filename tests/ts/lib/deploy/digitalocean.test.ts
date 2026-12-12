@@ -734,6 +734,8 @@ describe('DigitalOcean Deploy Provider', () => {
       const joined = commands.map(c => c.cmd).join('\n')
       expect(joined).to.not.match(/ufw allow 8080/)
       expect(joined).to.include('ufw --force delete allow 8080/tcp')
+      expect(joined).to.include('169.254.169.254/32')
+      expect(joined).to.include('DOCKER-USER')
       expect(joined).to.include('StrictHostKeyChecking=yes')
       expect(joined).to.not.include('StrictHostKeyChecking=no')
       const run = commands.find(c => c.cmd.includes("'docker'") && c.cmd.includes("'run'"))

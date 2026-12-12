@@ -297,7 +297,7 @@ whichever is available.
 > privilege model — the SSH key already grants full root access to the
 > droplet.
 
-Cast pins the droplet SSH host key before it opens a session. On create, it generates an ed25519 host key, installs that key through DigitalOcean user-data, and writes the public key to `~/.cast/ssh/known_hosts`. Deploy, image streaming, and upgrade reuse that file with host key checking enabled. A droplet created before the pin has no recorded key, and Cast refuses the SSH session. Shut it down and deploy again, or add a line you verified from the DigitalOcean console (`<ip> ssh-ed25519 <key>`).
+Cast pins the droplet SSH host key before it opens a session. On create, it generates a single-use bootstrap ed25519 host key, installs it through DigitalOcean user-data, and writes its public key to `~/.cast/ssh/known_hosts`. Once the first authenticated SSH connection succeeds, Cast generates a fresh ed25519 host key directly on the droplet, scrubs cached cloud-init user-data files on disk, and rotates the local pin in `~/.cast/ssh/known_hosts` so the active host private key never existed in cloud-init user-data or instance metadata. Droplet cloud-init and deploys also install boot-persistent `iptables` rules blocking DigitalOcean IMDS (`169.254.169.254`) from Docker containers and non-root host processes. Deploy, image streaming, and upgrade reuse `~/.cast/ssh/known_hosts` with host key checking enabled. A droplet created before the pin has no recorded key, and Cast refuses the SSH session. Shut it down and deploy again, or add a line you verified from the DigitalOcean console (`<ip> ssh-ed25519 <key>`).
 
 ### Creating a New Agent
 

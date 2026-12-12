@@ -45,7 +45,7 @@ short version:
 | **Docker** | self-hosted Docker on this machine | yes | n/a |
 | **Local** | not implemented; use Docker on this machine | no | n/a |
 
-DigitalOcean SSH checks the droplet host key. Cast generates an ed25519 key, installs it with the droplet user-data, and saves the public key in `~/.cast/ssh/known_hosts` before the first connection. Later deploys and upgrades reuse that file. A droplet that has no pinned key is refused. Recreate it, or add a key you verified from the DigitalOcean console.
+DigitalOcean SSH checks the droplet host key. Cast generates a single-use bootstrap ed25519 key, installs it with the droplet user-data, and saves its public key in `~/.cast/ssh/known_hosts` before the first connection. Immediately after that first authenticated SSH connection succeeds, Cast generates a fresh ed25519 host key directly on the droplet, scrubs cached cloud-init user-data files on disk, and updates `~/.cast/ssh/known_hosts` to pin the rotated key. Droplet cloud-init and deploys also apply boot-persistent `iptables` rules that block DigitalOcean IMDS (`169.254.169.254`) from Docker containers and non-root host processes. Later deploys and upgrades reuse `~/.cast/ssh/known_hosts`. A droplet that has no pinned key is refused. Recreate it, or add a key you verified from the DigitalOcean console.
 
 A new droplet uses size `s-2vcpu-2gb`. Pass `--size` with a size slug, such as `s-1vcpu-1gb`, to choose another size. An existing droplet keeps its original size.
 

@@ -7,20 +7,32 @@ import * as path from 'path'
 import * as sinon from 'sinon'
 
 import {
+  DROPLET_BLOCK_IMDS_COMMAND,
   DROPLET_CLOSE_PUBLIC_PORT,
   DROPLET_ENV_INSTALL_COMMAND,
+  DROPLET_IMDS_BLOCK_SCRIPT_PATH,
+  DROPLET_IMDS_BLOCK_SERVICE_PATH,
+  DROPLET_IMDS_IP,
+  DROPLET_ROTATE_HOST_KEY_COMMAND,
   assertDropletDockerRunIsPrivate,
+  buildDropletCloudInit,
   buildDropletDockerRunCommand,
   buildDropletEnvFile,
   buildDropletTunnelArgs,
   dropletDeploymentUrl,
   dropletHostFromUrl,
   isLoopbackClientUrl,
+  rotateDropletHostKey,
   startDropletSshTunnel,
 } from '../../../../typescript/cast-cli/src/lib/deploy/digitalocean'
 import {digitaloceanProvider} from '../../../../typescript/cast-cli/src/lib/deploy/providers/digitalocean'
 import * as droplet from '../../../../typescript/cast-cli/src/lib/deploy/digitalocean'
-import {generateEd25519HostKeyPair, recordPinnedHostKey} from '../../../../typescript/cast-cli/src/lib/deploy/ssh-hostkey'
+import {
+  castKnownHostsPath,
+  generateEd25519HostKeyPair,
+  pinnedPublicKey,
+  recordPinnedHostKey,
+} from '../../../../typescript/cast-cli/src/lib/deploy/ssh-hostkey'
 
 const SECRET = 'test-bearer-token'
 const INFERENCE = 'test-inference-key'
@@ -257,6 +269,120 @@ describe('DigitalOcean droplet exposure', () => {
         expect(error.message).to.not.include(SECRET)
       }
       expect(kill.called).to.equal(true)
+    })
+  })
+
+  describe('IMDS blocking and post-bootstrap SSH host key rotation', () => {
+    let sshDir = ''
+    let previousSshDir: string | undefined
+
+    beforeEach(() => {
+      sshDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cast-ssh-rotate-'))
+      previousSshDir = process.env.CAST_SSH_DIR
+      process.env.CAST_SSH_DIR = sshDir
+    })
+
+    afterEach(() => {
+      if (previousSshDir === undefined) delete process.env.CAST_SSH_DIR
+      else process.env.CAST_SSH_DIR = previousSshDir
+      if (sshDir) fs.rmSync(sshDir, {recursive: true, force: true})
+      sshDir = ''
+    })
+
+    it('installs boot-persistent IMDS firewall rules in cloud-init with single-line runcmd', () => {
+      const pair = generateEd25519HostKeyPair()
+      const cloudInit = buildDropletCloudInit({
+        privateKey: pair.privateKey,
+        publicKey: pair.publicKey,
+        baselineMotd: 'Welcome\n',
+        installScript: '#!/bin/bash\nexit 0\n',
+      })
+      const YAML = require('yaml')
+      const parsed = YAML.parse(cloudInit)
+
+      const imdsScript = parsed.write_files.find(
+        (file: {path?: string}) => file.path === DROPLET_IMDS_BLOCK_SCRIPT_PATH,
+      )
+      expect(imdsScript, 'IMDS block script should be written').to.exist
+      expect(imdsScript.content).to.include(DROPLET_IMDS_IP)
+      expect(imdsScript.content).to.include('DOCKER-USER')
+      expect(imdsScript.content).to.include('--uid-owner 0')
+
+      const imdsService = parsed.write_files.find(
+        (file: {path?: string}) => file.path === DROPLET_IMDS_BLOCK_SERVICE_PATH,
+      )
+      expect(imdsService, 'IMDS block systemd unit should be written').to.exist
+      expect(imdsService.content).to.include('After=network-online.target docker.service')
+      expect(imdsService.content).to.include(`ExecStart=${DROPLET_IMDS_BLOCK_SCRIPT_PATH}`)
+
+      const runcmd: string[] = parsed.runcmd
+      expect(runcmd.some(line => line.includes(DROPLET_IMDS_BLOCK_SCRIPT_PATH))).to.equal(true)
+      expect(runcmd.some(line => line.includes('cast-block-imds.service'))).to.equal(true)
+      for (const line of runcmd) {
+        expect(line).to.not.include('\n')
+      }
+    })
+
+    it('blocks IMDS in deploy-time command and scrubs user-data during host key rotation', () => {
+      expect(DROPLET_BLOCK_IMDS_COMMAND).to.include(DROPLET_IMDS_IP)
+      expect(DROPLET_BLOCK_IMDS_COMMAND).to.include('DOCKER-USER')
+      expect(DROPLET_BLOCK_IMDS_COMMAND).to.include('--uid-owner 0')
+      expect(DROPLET_BLOCK_IMDS_COMMAND).to.not.include(SECRET)
+
+      expect(DROPLET_ROTATE_HOST_KEY_COMMAND).to.include('ssh-keygen -q -t ed25519')
+      expect(DROPLET_ROTATE_HOST_KEY_COMMAND).to.include('/etc/ssh/ssh_host_ed25519_key')
+      expect(DROPLET_ROTATE_HOST_KEY_COMMAND).to.include('/var/lib/cloud/instances/*/user-data*')
+      expect(DROPLET_ROTATE_HOST_KEY_COMMAND).to.include('cat /etc/ssh/ssh_host_ed25519_key.pub')
+    })
+
+    it('rotates the pinned SSH host key and replaces the bootstrap pin', async () => {
+      const bootstrap = generateEd25519HostKeyPair()
+      const rotated = generateEd25519HostKeyPair()
+      recordPinnedHostKey('203.0.113.50', bootstrap.publicKey, '9001')
+
+      let seenCmd = ''
+      const result = await rotateDropletHostKey('203.0.113.50', '9001', async (_ip, cmd) => {
+        seenCmd = cmd
+        return {stdout: `${rotated.publicKey} cast-droplet-host\n`, stderr: '', exitCode: 0}
+      })
+
+      expect(seenCmd).to.equal(DROPLET_ROTATE_HOST_KEY_COMMAND)
+      expect(result).to.equal(rotated.publicKey)
+      expect(pinnedPublicKey('203.0.113.50')).to.equal(rotated.publicKey)
+      const knownHosts = fs.readFileSync(castKnownHostsPath(), 'utf8')
+      expect(knownHosts).to.include(`203.0.113.50 ${rotated.publicKey}`)
+      expect(knownHosts).to.not.include(bootstrap.publicKey)
+      const store = JSON.parse(fs.readFileSync(path.join(sshDir, 'droplet-hostkeys.json'), 'utf8'))
+      expect(store.droplets['9001'].publicKey).to.equal(rotated.publicKey)
+    })
+
+    it('rejects host key rotation when the droplet returns the unchanged bootstrap key or invalid output', async () => {
+      const bootstrap = generateEd25519HostKeyPair()
+      recordPinnedHostKey('203.0.113.51', bootstrap.publicKey, '9002')
+
+      try {
+        await rotateDropletHostKey('203.0.113.51', '9002', async () => ({
+          stdout: `${bootstrap.publicKey}\n`,
+          stderr: '',
+          exitCode: 0,
+        }))
+        expect.fail('should reject unchanged bootstrap key')
+      } catch (err: any) {
+        expect(err.message).to.include('did not produce a new key')
+      }
+
+      try {
+        await rotateDropletHostKey('203.0.113.51', '9002', async () => ({
+          stdout: 'not-a-valid-key\n',
+          stderr: '',
+          exitCode: 0,
+        }))
+        expect.fail('should reject malformed key')
+      } catch (err: any) {
+        expect(err.message).to.include('ssh-ed25519')
+      }
+
+      expect(pinnedPublicKey('203.0.113.51')).to.equal(bootstrap.publicKey)
     })
   })
 })
