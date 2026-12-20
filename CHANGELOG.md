@@ -7,14 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.0] - 2026-12-20
+
 ### Added
 
+- `cast import` reads a castbot export blob from stdin and stores a local MicroVM deployment. The blob must name the agent, a castbot agent id, an https URL on port 443 under `microvm.ondigitalocean.com`, provider `microvm`, and a CLI token. The command writes one `deployments` row with `managed_by` set to `castbot`, stores the SHA-256 of the token, and saves the raw token in the keychain or token file. `cast connect` uses that imported token as the agent token. `cast shutdown` and `cast upgrade` refuse a castbot-managed row. `cast import --remove <name>` deletes only the local row and its token. ([#426](https://github.com/scott/castagent/pull/426))
 - `write_file` and `edit_file` built-in tools write UTF-8 text inside the agent workspace (`CAST_AGENT_PATH`). A path that leaves that directory, including with `..` or a symlink, is refused. `edit_file` replaces one exact string and leaves the file unchanged when that string is missing or appears more than once. Both tools default to `ask` when `harness.permissions` has no entry. A write to `memory/notes.md` redacts provider keys. ([#427](https://github.com/scott/castagent/pull/427))
 - `web_fetch` fetches an `http` or `https` URL with GET and returns text. HTML is converted to markdown. The body is limited to 1 MiB and the request times out after 20 seconds. Private, loopback, link-local, and metadata addresses are refused, including after DNS resolution and on redirects. A missing permission defaults to `ask`, so a query string cannot leave the workspace without approval. Set `web_fetch: always-allow` to fetch without a prompt. ([#427](https://github.com/scott/castagent/pull/427))
+- OpenCode Go is an OpenAI-compatible inference provider. `opencode-go/<model>` calls `https://opencode.ai/inference/go/openai/v1` with `OPENCODE_API_KEY`. The default model is `opencode-go/kimi-k3`. Fallback ids are `kimi-k3`, `deepseek-v4.1-flash`, and `glm-5.3-flash`. The model list drops embedding, decision, and `jev-` ids. ([#429](https://github.com/scott/castagent/pull/429))
+- Agents can call `context_size` to see how large the current turn is. The report is counts only and does not quote the conversation. The tool is registered even when `agent.yaml` omits it. A missing permission stays `always-allow`. `context_size: deny` still denies the call. Streaming copies provider usage onto the stored assistant message, so the next turn can report `last_model_input_tokens`. ([#431](https://github.com/scott/castagent/pull/431))
+- Before each turn, the runtime compacts the stored session when it passes the model budget. One summary replaces the old tail. The latest messages stay verbatim. A failed, empty, or timed-out summary drops the oldest messages and leaves a marker. Oversized tool results are trimmed for the model call and are not written into the stored session. The stored list is written to `memory/context/<sha256 of the session id>.json` after a compaction and after a successful turn. ([#432](https://github.com/scott/castagent/pull/432))
+- `task/cancel` stops one in-progress chat stream. The id is the `streamId` from `message/send`. Followers receive `[DONE]` and stop. A later resume of the same id does not start the reply again. An unknown or finished id returns `-32602` "No running task". Closing the HTTP client still leaves the producer running. The session keeps the user turn and any partial assistant text. The exchange is not written to memory. ([#434](https://github.com/scott/castagent/pull/434))
+
+### Changed
+
+- A listed model compacts the stored session when it passes half of its published context window. An unlisted model stays at 80,000 estimated tokens. `context_size` reports that budget, and the window when one is listed. A long tail is summarized in at most three passes and stored as one summary. The context file cap is 4 MB. ([#433](https://github.com/scott/castagent/pull/433))
 
 ### Fixed
 
 - Git tools use `CAST_AGENT_PATH` when `CAST_AGENT_DIR` is unset. The runtime sets `CAST_AGENT_PATH` from `--agent-path`. An existing `CAST_AGENT_DIR` value still wins. ([#427](https://github.com/scott/castagent/pull/427))
+- `python/requirements.lock` pins `opentelemetry-api` 1.45.2, which fixes CVE-2026-126360. ([#430](https://github.com/scott/castagent/pull/430))
 
 ## [2.8.1] - 2026-10-22
 

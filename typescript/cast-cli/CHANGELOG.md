@@ -1,5 +1,21 @@
 # cast-cli
 
+## 2.9.0
+
+### Minor Changes
+
+- 5fc2bdb: Add `cast import` for a castbot-managed MicroVM machine. Shutdown and upgrade refuse that row. `cast import --remove` deletes only the local entry.
+- 8b1e98d: Add `write_file`, `edit_file`, and `web_fetch`. Git tools fall back to `CAST_AGENT_PATH` when `CAST_AGENT_DIR` is unset.
+- 1d208ce: Add OpenCode Go as an OpenAI-compatible inference provider. Model ids use the `opencode-go/` prefix and `OPENCODE_API_KEY`.
+- 668c1f4: Report the live model context size with `context_size`.
+- 6e26fa6: Bound the live model context and persist the compacted session.
+- 25b5209: Compact at half of a listed model's context window.
+- 25154fe: Stop one in-progress chat stream with task/cancel.
+
+### Patch Changes
+
+- 7abd8af: Bump opentelemetry-api to 1.45.2 in requirements.lock.
+
 ## 2.8.1
 
 ### Patch Changes
