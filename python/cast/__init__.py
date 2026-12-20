@@ -1,6 +1,6 @@
 # Python Cast package
 
-__version__ = "2.8.1"
+__version__ = "2.9.0"
 
 # Import versioning and releases modules for easier access
 from cast.versioning import VersionInfo, VersioningError

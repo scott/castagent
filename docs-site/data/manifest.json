@@ -77,6 +77,11 @@
       "description": "Show the working tree status of an agent"
     },
     {
+      "id": "import",
+      "full": "cast import",
+      "description": "Import a castbot machine into the local Cast CLI"
+    },
+    {
       "id": "list",
       "full": "cast list",
       "description": "List all agents"
@@ -558,6 +563,10 @@
     }
   ],
   "changelog": [
+    {
+      "version": "2.9.0",
+      "date": "2026-12-20"
+    },
     {
       "version": "2.8.1",
       "date": "2026-10-22"

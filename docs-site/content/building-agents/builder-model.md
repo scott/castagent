@@ -34,6 +34,7 @@ cast model gemini/gemini-3.8-flash
 cast model anthropic-api/claude-sonnet-5-5
 cast model digitalocean/llama3.3-70b-instruct
 cast model ollama/qwen3
+cast model opencode-go/kimi-k3
 cast model --list
 cast model --list --json
 cast model --current --json
@@ -41,8 +42,8 @@ cast model --current --json
 
 `anthropic/claude-sonnet-4.6` and `openrouter/minimax/minimax-m2.5` stay on
 OpenRouter. `openai/`, `anthropic/`, `google/`, and `x-ai/` do too.
-`openai-api/`, `xai/`, `gemini/`, `anthropic-api/`, `digitalocean/`, and
-`ollama/` call that provider directly. Keys, base URLs, and what deploy
+`openai-api/`, `xai/`, `gemini/`, `anthropic-api/`, `digitalocean/`,
+`opencode-go/`, and `ollama/` call that provider directly. Keys, base URLs, and what deploy
 forwards are on [Inference providers](getting-started/inference-providers).
 Switch the active provider with [cast provider](getting-started/provider).
 
