@@ -211,7 +211,55 @@ export_tool_path() {
 node_ok() {
     check_command node || return 1
     check_command npm || return 1
-    compare_versions "$(get_node_version)" "18.0.0"
+    compare_versions "$(get_node_version)" "20.0.0"
+}
+
+# Native addons such as better-sqlite3 need a C++ compiler when no prebuild
+# matches this Node.js ABI. Node.js 26 headers also require C++20.
+ensure_cxx_compiler() {
+    if check_command c++ || check_command clang++ || check_command g++; then
+        return 0
+    fi
+    log_error "A C++ compiler is required to install Cast's native Node modules."
+    if [ "$(uname -s)" = Darwin ]; then
+        log_info "Install the Xcode command line tools, then run this script again:"
+        log_info "  xcode-select --install"
+    else
+        log_info "Install a C++ compiler (build-essential, gcc-c++, or base-devel), then run this script again."
+    fi
+    exit 1
+}
+
+npm_install_dir() {
+    local dir="$1"
+    local label="$2"
+
+    log_info "Installing ${label}..."
+    if (cd "$dir" && npm install </dev/null); then
+        return 0
+    fi
+    log_error "npm install failed in $dir for Node.js $(node -v)."
+    log_info "better-sqlite3 is a native SQLite addon. Node.js $(get_node_version) needs a matching prebuild or a C++20 compiler."
+    if [ "$(uname -s)" = Darwin ]; then
+        log_info "If the compiler is missing, install the Xcode command line tools: xcode-select --install"
+    else
+        log_info "If the compiler is missing, install build-essential or the equivalent C++ package."
+    fi
+    log_info "Then run this script again."
+    exit 1
+}
+
+verify_better_sqlite3() {
+    local dir
+
+    for dir in "$SCRIPT_DIR/typescript/cast-cli" "$SCRIPT_DIR/typescript/cast-tui"; do
+        if (cd "$dir" && node -e "require('better-sqlite3')" >/dev/null 2>&1); then
+            continue
+        fi
+        log_error "better-sqlite3 did not load under Node.js $(node -v) from $dir."
+        log_info "Cast needs a better-sqlite3 build for this Node.js version. Re-run ./install.sh after Node.js or the C++ compiler is fixed."
+        exit 1
+    done
 }
 
 checksums_path() {
@@ -510,7 +558,7 @@ ensure_node() {
     fi
     install_node_tarball
     if ! node_ok; then
-        log_error "Node.js >= 18 is still not available after installation."
+        log_error "Node.js >= 20 is still not available after installation."
         exit 1
     fi
 }
@@ -820,6 +868,7 @@ ensure_git
 ensure_node
 ensure_python
 ensure_bun
+ensure_cxx_compiler
 persist_path
 
 # Check Node.js
@@ -827,16 +876,16 @@ if check_command node; then
     NODE_VERSION=$(get_node_version)
     log_info "Node.js found: v$NODE_VERSION"
     
-    if compare_versions "$NODE_VERSION" "18.0.0"; then
-        log_success "Node.js version is compatible (>= 18.0.0)"
+    if compare_versions "$NODE_VERSION" "20.0.0"; then
+        log_success "Node.js version is compatible (>= 20.0.0)"
     else
-        log_error "Node.js version $NODE_VERSION is too old. Required: >= 18.0.0"
+        log_error "Node.js version $NODE_VERSION is too old. Required: >= 20.0.0"
         log_info "Please upgrade Node.js: https://nodejs.org/"
         exit 1
     fi
 else
     log_error "Node.js is not installed"
-    log_info "Please install Node.js >= 18.0.0: https://nodejs.org/"
+    log_info "Please install Node.js >= 20.0.0: https://nodejs.org/"
     exit 1
 fi
 
@@ -922,21 +971,10 @@ echo ""
 # ============================================
 log_info "Installing Node.js dependencies..."
 
-cd "$SCRIPT_DIR"
-
-# Install root package
-log_info "Installing root dependencies..."
-npm install </dev/null
-
-# Install CLI dependencies
-log_info "Installing cast-cli dependencies..."
-cd "$SCRIPT_DIR/typescript/cast-cli"
-npm install </dev/null
-
-# Install TUI dependencies
-log_info "Installing cast-tui dependencies..."
-cd "$SCRIPT_DIR/typescript/cast-tui"
-npm install </dev/null
+npm_install_dir "$SCRIPT_DIR" "root dependencies"
+npm_install_dir "$SCRIPT_DIR/typescript/cast-cli" "cast-cli dependencies"
+npm_install_dir "$SCRIPT_DIR/typescript/cast-tui" "cast-tui dependencies"
+verify_better_sqlite3
 
 cd "$SCRIPT_DIR"
 

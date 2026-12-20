@@ -16,7 +16,7 @@ terminal UI. The CLI and the TUI always share the same version.
 The one-liner installs these on macOS and Linux when they are missing. Install
 them yourself when you clone the repo and run `./install.sh` from that checkout.
 
-- **Node.js 18 or newer** (the one-liner installs pinned Node.js 20.20.2).
+- **Node.js 20 or newer** (the one-liner installs pinned Node.js 20.20.2).
 - **Python 3.11 or newer** (the one-liner installs Python 3.12).
 - **Bun 1.4.3** (the one-liner installs this pinned build). Required to render the TUI.
 - **git**, **gnupg** (the `gpg` command), **tar**, **unzip**, and a C compiler. Linux also needs libsecret.
@@ -195,6 +195,15 @@ file "$(which cast)"
 If the result is a `Mach-O`/`ELF` executable (not a `bash` script), run
 `./upgrade.sh` from the project root — it will remove the stale binary and
 refresh the `~/.local/bin/cast` symlink.
+
+**`npm install` fails while building `better-sqlite3`, with `C++20 or later required` or `No prebuilt binaries found`.**
+
+Cast stores local state in SQLite through the native `better-sqlite3` addon.
+Older addon versions have no prebuild for current Node.js releases, and a
+source build then fails against those Node headers. Use Node.js 20 or newer
+and a Cast checkout that depends on `better-sqlite3` 12.11.1 or later, then
+re-run `./install.sh`. On macOS the Xcode command line tools must be
+installed (`xcode-select --install`) when a prebuild is missing.
 
 ## Uninstalling
 

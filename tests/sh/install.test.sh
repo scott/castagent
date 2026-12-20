@@ -489,6 +489,9 @@ assert_not_contains "$SCRIPT_SRC" "raw.githubusercontent.com/scott/castagent/mai
 assert_not_contains "$SCRIPT_SRC" "https://astral.sh/uv/install.sh" "installer does not run the uv shell script"
 assert_not_contains "$SCRIPT_SRC" "https://bun.sh/install" "installer does not run the bun shell script"
 assert_not_contains "$SCRIPT_SRC" "https://nodejs.org/dist/latest-" "installer does not follow the floating Node channel"
+assert_contains "$SCRIPT_SRC" "compare_versions \"\$(get_node_version)\" \"20.0.0\"" "installer requires Node.js 20"
+assert_contains "$SCRIPT_SRC" "require('better-sqlite3')" "installer checks that better-sqlite3 loads"
+assert_contains "$SCRIPT_SRC" "ensure_cxx_compiler()" "installer checks for a C++ compiler"
 grep -F -q 'node 20.20.2 linux-x64 19e56f0825510207dd904f087fe52faa0a4eb6b2aab5f0ea7a33830d04888b8b' "$SOURCE_ROOT/install-checksums.txt" \
     || fail "published node linux-x64 pin drifted"
 grep -F -q 'uv 0.13.1 linux-x64 eadd9d27c134ab5ac1ffd4473b97a741407f3ea238288f03121fc4deddf90220' "$SOURCE_ROOT/install-checksums.txt" \

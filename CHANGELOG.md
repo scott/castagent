@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Git tools use `CAST_AGENT_PATH` when `CAST_AGENT_DIR` is unset. The runtime sets `CAST_AGENT_PATH` from `--agent-path`. An existing `CAST_AGENT_DIR` value still wins. ([#427](https://github.com/scott/castagent/pull/427))
+- `install.sh` and `upgrade.sh` install `better-sqlite3` 12.11.1, which ships a Node.js 26 prebuild. The previous 9.x and 11.x addons had no Node.js 26 binary, and the source build failed because those Node headers require C++20. The installer now requires Node.js 20 or newer, checks for a C++ compiler, and stops if `better-sqlite3` cannot be loaded after `npm install`.
 
 ## [2.8.1] - 2026-10-22
 

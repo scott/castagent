@@ -56,7 +56,7 @@ Describe what you want, and Cast Agent builds the complete agent scaffold with i
 
 ### Prerequisites
 
-- Node.js >= 18
+- Node.js >= 20
 - Python >= 3.11
 - Bun (for OpenTUI - install from https://bun.sh)
 
