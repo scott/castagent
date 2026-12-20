@@ -216,14 +216,14 @@ require_tools() {
     fi
 
     if ! check_command node; then
-        log_error "Node.js is not installed (required: >= 18)"
+        log_error "Node.js is not installed (required: >= 20)"
         exit 1
     fi
     node_version="$(node -v | sed 's/^v//')"
-    if version_ge "$node_version" "18.0.0"; then
+    if version_ge "$node_version" "20.0.0"; then
         log_info "Node.js v$node_version"
     else
-        log_error "Node.js v$node_version is too old. Required: >= 18"
+        log_error "Node.js v$node_version is too old. Required: >= 20"
         exit 1
     fi
 
@@ -543,10 +543,20 @@ fast_forward() {
 }
 
 install_node() {
+    local dir
+
     log_info "Installing Node.js dependencies..."
     (cd "$ROOT" && npm install --no-fund --no-audit </dev/null)
     (cd "$ROOT/typescript/cast-cli" && npm install --no-fund --no-audit </dev/null)
     (cd "$ROOT/typescript/cast-tui" && npm install --no-fund --no-audit </dev/null)
+    for dir in "$ROOT/typescript/cast-cli" "$ROOT/typescript/cast-tui"; do
+        if (cd "$dir" && node -e "require('better-sqlite3')" >/dev/null 2>&1); then
+            continue
+        fi
+        log_error "better-sqlite3 did not load under Node.js $(node -v) from $dir."
+        log_info "Cast needs a better-sqlite3 build for this Node.js version."
+        exit 1
+    done
     log_success "Node.js dependencies installed"
 }
 
